@@ -2,35 +2,51 @@
    PlanoFerias — Edge Function "planoferias-importar"
    ------------------------------------------------------------
    Recebe documentos (capturas de ecrã, PDF, CSV/TXT) + a lista de
-   movimentos já registados na app e pede ao Gemini que proponha
-   o que criar/corrigir. NÃO escreve nada na BD: devolve propostas
-   e é a app (js/app.js) que as mostra para revisão e só grava as
-   que o utilizador aprovar.
+   movimentos já registados na app e pede a uma IA que proponha o
+   que criar/corrigir. NÃO escreve nada nas tabelas da app: devolve
+   propostas e é a app (js/app.js) que as mostra para revisão e só
+   grava as que o utilizador aprovar.
+
+   Dois motores, escolhidos pelo utilizador em cada importação
+   (`motor` no pedido):
+   - "gemini" (por omissão) — mesma estratégia das funções irmãs
+     (sugerir-vinho, ...): GEMINI_MODEL se estiver definido, depois o
+     ponteiro "gemini-flash-latest", outros flash descobertos na API e,
+     em último caso, "gemini-flash-lite-latest". Só ponteiros/descoberta,
+     nunca nomes de versão fixos (a Google reforma-os).
+   - "claude" — Claude Haiku 5.5, com structured outputs (o JSON vem
+     garantido pelo schema).
 
    Segurança:
    - Só os 2 membros do PlanoFerias podem chamar (verifica-se
      planoferias.is_member() com o JWT do próprio utilizador — o
      projeto Supabase é partilhado com outras apps, por isso um JWT
      válido não chega).
-   - A chave vive no segredo GEMINI_API_KEY das Edge Functions (o
-     mesmo das outras apps do projeto; nunca no frontend).
+   - As chaves vivem nos segredos GEMINI_API_KEY / ANTHROPIC_API_KEY das
+     Edge Functions (os mesmos das outras apps do projeto).
    - O prompt de sistema é montado aqui; o cliente só manda dados.
 
-   Modelo: mesma estratégia das funções irmãs (sugerir-vinho, ...):
-   GEMINI_MODEL se estiver definido, depois o ponteiro
-   "gemini-flash-latest", depois outros flash descobertos na API e,
-   em último caso, "gemini-flash-lite-latest". Só ponteiros/descoberta,
-   nunca nomes de versão fixos (a Google reforma-os).
+   Registo: cada análise (ok ou erro) fica em `ia_uso.registos`, o
+   registo central de acessos à IA partilhado pelas apps do projeto
+   (painel AI-API-Control): uma linha por chamada, de UMA conta (google
+   ou anthropic, que o painel tira do `modelo`), com a `funcionalidade`
+   = alvo ("conta" / "penas"). Nunca deita a resposta abaixo por falhar.
 
    Deploy: ver db/README.md (secção "Importação com IA").
    ============================================================ */
 
+import Anthropic from "@anthropic-ai/sdk";
+import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod";
 
 const GAPI = "https://generativelanguage.googleapis.com/v1beta";
 // Teto POSITIVO de raciocínio — nunca ilimitado (dava "200 vazio" nas
 // funções irmãs). Emparelhar previsões com movimentos reais pede algum.
 const THINKING_BUDGET = 4096;
+const CLAUDE_MODELO = "claude-haiku-5-5";
+// O Haiku é rápido e barato: "high" dá-lhe folga para emparelhar bem sem
+// se aproximar do limite de tempo.
+const CLAUDE_EFFORT = "high" as const;
 // Limite de 150 s das Edge Functions (plano grátis): deixa margem para responder.
 const PRAZO_MS = 135_000;
 const MAX_FICHEIROS = 10;
@@ -46,10 +62,16 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
 }
 
+class ErroAnalise extends Error {
+  status: number;
+  constructor(message: string, status: number) { super(message); this.status = status; }
+}
+
 /* ---------- pedido (vindo da app) ---------- */
 
 const Pedido = z.object({
   alvo: z.enum(["conta", "penas"]),
+  motor: z.enum(["gemini", "claude"]).default("gemini"),
   hoje: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   quem_importa: z.string().max(40),
   notas: z.string().max(4000).default(""),
@@ -62,6 +84,45 @@ const Pedido = z.object({
   })).min(1).max(MAX_FICHEIROS),
 });
 type Pedido = z.infer<typeof Pedido>;
+
+/* ---------- resposta (schema do structured output do Claude; o Gemini
+   recebe a mesma forma descrita no prompt e passa por normalizar()) ---------- */
+
+const camposComuns = {
+  origem: z.string().describe("A linha do documento tal como aparece (abreviada)"),
+  acao: z.enum(["criar", "corrigir", "ok"]),
+  ref_id: z.string().nullable().describe("id do registo existente (corrigir/ok); null em criar"),
+  data: z.string().describe("AAAA-MM-DD"),
+  descricao: z.string(),
+};
+const camposFinais = {
+  motivo: z.string().describe("1 frase curta a justificar a decisão"),
+  confianca: z.enum(["alta", "media", "baixa"]),
+};
+const PropostaConta = z.object({
+  ...camposComuns,
+  tipo: z.enum(["contribuicao", "receita", "despesa"]),
+  pessoa: z.enum(["Diogo", "Margarida", "Comum"]),
+  valor: z.number().describe("Euros, sempre positivo; o sentido vem do tipo"),
+  ...camposFinais,
+});
+const PropostaPenas = z.object({
+  ...camposComuns,
+  tipo: z.enum(["carregamento", "pagamento"]),
+  valor: z.number().describe("Euros, sempre positivo. Num pagamento: o TOTAL pago (parte Edenred + parte da conta de férias)"),
+  base: z.number().nullable().describe("Mensalidade base quando há itens discriminados; senão null"),
+  itens: z.array(z.object({ d: z.string(), v: z.number() })).describe("Extras (+) e descontos (−) do pagamento; [] se não houver"),
+  ferias: z.number().nullable().describe("Parte paga pela conta de férias, só se for conhecida; senão null"),
+  ...camposFinais,
+});
+const resultadoDe = <T extends z.ZodType>(proposta: T) => z.object({
+  resumo: z.string(),
+  saldo_documento: z.object({ valor: z.number(), data: z.string() }).nullable(),
+  propostas: z.array(proposta),
+  avisos: z.array(z.string()),
+});
+const ResultadoConta = resultadoDe(PropostaConta);
+const ResultadoPenas = resultadoDe(PropostaPenas);
 
 /* ---------- prompts ---------- */
 
@@ -134,7 +195,99 @@ async function isMember(authorization: string, apikey: string): Promise<boolean>
   return (await r.json()) === true;
 }
 
-/* ---------- escolha do modelo (mesma estratégia das funções irmãs) ---------- */
+/* Email de quem chamou, para a coluna `quem` do registo. O JWT já foi
+   validado pelo PostgREST no is_member(); aqui só se lê o payload. */
+function emailDoJwt(authorization: string): string | null {
+  try {
+    const b64 = authorization.replace(/^Bearer\s+/i, "").split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    const payload = JSON.parse(atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4)));
+    return typeof payload.email === "string" ? payload.email.toLowerCase() : null;
+  } catch (_) { return null; }
+}
+
+/* ---------- registo central (ia_uso) ---------- */
+
+type Uso = { entrada: number; saida: number; pensamento: number };
+type Tentativa = { modelo: string; estado: number | string; uso?: Uso };
+type Registo = { modelo: string | null; uso: Uso; tentativas: Tentativa[] };
+const novoRegisto = (): Registo => ({ modelo: null, uso: { entrada: 0, saida: 0, pensamento: 0 }, tentativas: [] });
+function somarUso(reg: Registo, u: Uso) {
+  reg.uso.entrada += u.entrada; reg.uso.saida += u.saida; reg.uso.pensamento += u.pensamento;
+}
+
+const sbServico = () => ({ url: Deno.env.get("SUPABASE_URL"), srv: Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "" });
+
+/* Preços por modelo, da MESMA tabela que o painel usa (ia_uso.precos, na
+   moeda da conta) × câmbio da conta (ia_uso.contas) → euros. Lidos uma vez
+   por worker; se falharem, o custo estimado fica null (o painel pesa na
+   mesma pelos tokens). Mesma escolha da ia_uso.preco_de(): nome exato, senão
+   o padrão com '*' mais comprido que encaixe. */
+type Preco = { modelo: string; conta: string; eur_entrada_1m: number; eur_saida_1m: number; eur_pensamento_1m: number | null };
+let _precos: { precos: Preco[]; cambio: Record<string, number> } | null = null;
+async function tabelaPrecos(): Promise<typeof _precos> {
+  if (_precos) return _precos;
+  const { url, srv } = sbServico();
+  if (!url || !srv) return null;
+  try {
+    const h = { apikey: srv, Authorization: `Bearer ${srv}`, "Accept-Profile": "ia_uso" };
+    const [rp, rc] = await Promise.all([
+      fetch(`${url}/rest/v1/precos?select=modelo,conta,eur_entrada_1m,eur_saida_1m,eur_pensamento_1m`, { headers: h, signal: AbortSignal.timeout(5_000) }),
+      fetch(`${url}/rest/v1/contas?select=conta,eur_por_unidade`, { headers: h, signal: AbortSignal.timeout(5_000) }),
+    ]);
+    if (!rp.ok || !rc.ok) return null;
+    const precos = (await rp.json()) as Preco[];
+    const cambio: Record<string, number> = {};
+    for (const c of (await rc.json()) as { conta: string; eur_por_unidade: number }[]) cambio[c.conta] = Number(c.eur_por_unidade);
+    _precos = { precos, cambio };
+  } catch (_) { return null; }
+  return _precos;
+}
+async function custoEstimadoEur(modelo: string | null, u: Uso): Promise<number | null> {
+  const t = await tabelaPrecos();
+  if (!t || !modelo) return null;
+  const nome = modelo.split(" + ")[0].trim();
+  const p = t.precos.find((x) => x.modelo === nome)
+    ?? t.precos.filter((x) => x.modelo.includes("*") && new RegExp("^" + x.modelo.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$").test(nome))
+      .sort((a, b) => b.modelo.length - a.modelo.length)[0];
+  if (!p) return null;
+  const naMoeda = (u.entrada * Number(p.eur_entrada_1m) + u.saida * Number(p.eur_saida_1m)
+    + u.pensamento * Number(p.eur_pensamento_1m ?? p.eur_saida_1m)) / 1_000_000;
+  return Math.round(naMoeda * (t.cambio[p.conta] ?? 1) * 1_000_000) / 1_000_000;
+}
+
+async function registarIaUso(a: {
+  estado: "ok" | "erro"; funcionalidade: string; reg: Registo; ms: number; quem: string | null;
+  erro?: string; detalhe: Record<string, unknown>;
+}): Promise<void> {
+  try {
+    const { url, srv } = sbServico();
+    if (!url || !srv) return;
+    const u = a.reg.uso;
+    const custo = await custoEstimadoEur(a.reg.modelo, u);
+    const r = await fetch(`${url}/rest/v1/registos`, {
+      method: "POST",
+      headers: {
+        apikey: srv, Authorization: `Bearer ${srv}`,
+        "Content-Type": "application/json", "Content-Profile": "ia_uso", Prefer: "return=minimal",
+      },
+      signal: AbortSignal.timeout(5_000),
+      body: JSON.stringify({
+        app: "planoferias", funcao: "planoferias-importar", funcionalidade: a.funcionalidade,
+        estado: a.estado, modelo: a.reg.modelo, pesquisa_web: false,
+        tokens_entrada: u.entrada || null, tokens_saida: u.saida || null, tokens_pensamento: u.pensamento || null,
+        tokens_total: (u.entrada + u.saida + u.pensamento) || null,
+        custo_estimado_eur: custo, duracao_ms: a.ms, quem: a.quem,
+        erro: a.estado === "erro" ? (a.erro ?? "").slice(0, 500) || null : null,
+        detalhe: { ...a.detalhe, pesquisa: false, tentativas: a.reg.tentativas, custo_estimado_eur: custo, ms: a.ms },
+      }),
+    });
+    if (!r.ok) console.log("[importar] ia_uso falhou:", r.status, (await r.text().catch(() => "")).slice(0, 200));
+  } catch (e) {
+    console.log("[importar] ia_uso erro:", String((e as Error)?.message ?? e).slice(0, 200));
+  }
+}
+
+/* ---------- Gemini: escolha do modelo (mesma estratégia das funções irmãs) ---------- */
 
 let _flash: string[] | null = null;
 function rankFlash(names: string[]): string[] {
@@ -247,42 +400,33 @@ function normalizar(j: Qualquer, alvo: Pedido["alvo"]) {
 
 /* ---------- análise ---------- */
 
-function partes(p: Pedido): Qualquer[] {
-  const out: Qualquer[] = [];
-  p.ficheiros.forEach((f, i) => {
-    out.push({ text: `Documento ${i + 1}: ${f.nome}` });
-    if (f.tipo === "text/plain") out.push({ text: `<documento nome="${f.nome.replace(/"/g, "'")}">\n${f.dados}\n</documento>` });
-    else out.push({ inline_data: { mime_type: f.tipo, data: f.dados } });
-  });
-  const contexto = {
-    alvo: p.alvo,
-    hoje: p.hoje,
-    quem_importa: p.quem_importa,
-    notas: p.notas || null,
-    saldo_app_hoje: p.saldo_app_hoje ?? null,
-    existentes: p.existentes,
-  };
-  out.push({ text: "Contexto da app (JSON):\n" + JSON.stringify(contexto) + "\n\nAnalisa os documentos acima e devolve só o JSON pedido." });
-  return out;
-}
+const systemDe = (p: Pedido) => p.alvo === "conta" ? SYSTEM_CONTA : SYSTEM_PENAS;
+const contextoDe = (p: Pedido) => "Contexto da app (JSON):\n" + JSON.stringify({
+  alvo: p.alvo,
+  hoje: p.hoje,
+  quem_importa: p.quem_importa,
+  notas: p.notas || null,
+  saldo_app_hoje: p.saldo_app_hoje ?? null,
+  existentes: p.existentes,
+}) + "\n\nAnalisa os documentos acima e devolve só o JSON pedido.";
+const textoDoc = (nome: string, dados: string) => `<documento nome="${nome.replace(/"/g, "'")}">\n${dados}\n</documento>`;
 
-class ErroAnalise extends Error {
-  status: number;
-  constructor(message: string, status: number) { super(message); this.status = status; }
-}
-
-async function analisar(p: Pedido, key: string) {
+async function analisarGemini(p: Pedido, key: string, reg: Registo) {
   const fim = Date.now() + PRAZO_MS;
-  const corpoBase = {
-    system_instruction: { parts: [{ text: p.alvo === "conta" ? SYSTEM_CONTA : SYSTEM_PENAS }] },
-    contents: [{ role: "user", parts: partes(p) }],
-  };
+  const parts: Qualquer[] = [];
+  p.ficheiros.forEach((f, i) => {
+    parts.push({ text: `Documento ${i + 1}: ${f.nome}` });
+    parts.push(f.tipo === "text/plain" ? { text: textoDoc(f.nome, f.dados) } : { inline_data: { mime_type: f.tipo, data: f.dados } });
+  });
+  parts.push({ text: contextoDe(p) });
+  const corpoBase = { system_instruction: { parts: [{ text: systemDe(p) }] }, contents: [{ role: "user", parts }] };
   const motivos: string[] = [];
   let chaveRecusada = false;
 
   const tentar = async (m: string, pensar: boolean): Promise<Qualquer | null> => {
     const resta = fim - Date.now();
     if (resta < 5_000) { motivos.push(`sem tempo (${m})`); return null; }
+    reg.modelo = m;
     const generationConfig: Record<string, unknown> = { response_mime_type: "application/json" };
     if (pensar) generationConfig.thinkingConfig = { thinkingBudget: THINKING_BUDGET };
     let r: Response;
@@ -294,27 +438,27 @@ async function analisar(p: Pedido, key: string) {
         body: JSON.stringify({ ...corpoBase, generationConfig }),
       });
     } catch (e) {
-      motivos.push(`${e instanceof Error && e.name === "TimeoutError" ? "timeout" : "sem ligação"} (${m})`);
+      const motivo = e instanceof Error && e.name === "TimeoutError" ? "timeout" : "sem ligação";
+      motivos.push(`${motivo} (${m})`); reg.tentativas.push({ modelo: m, estado: motivo });
       return null;
     }
     // Um 400 com thinkingConfig pode ser só o modelo a recusá-lo: repete sem ele.
-    if (r.status === 400 && pensar) return await tentar(m, false);
+    if (r.status === 400 && pensar) { reg.tentativas.push({ modelo: m, estado: "400 (repete sem raciocínio)" }); return await tentar(m, false); }
     if (r.status === 401 || r.status === 403) chaveRecusada = true;
-    if (!r.ok) { motivos.push(`HTTP ${r.status} (${m})`); return null; }
+    if (!r.ok) { motivos.push(`HTTP ${r.status} (${m})`); reg.tentativas.push({ modelo: m, estado: r.status }); return null; }
     const d = await r.json();
     const cand = d?.candidates?.[0];
+    const um = d?.usageMetadata ?? {};
+    const uso = { entrada: um.promptTokenCount ?? 0, saida: um.candidatesTokenCount ?? 0, pensamento: um.thoughtsTokenCount ?? 0 };
+    somarUso(reg, uso);
+    reg.tentativas.push({ modelo: m, estado: cand?.finishReason ?? 200, uso });
+    console.log("[importar]", p.alvo, m, cand?.finishReason, JSON.stringify(um));
     const texto = (cand?.content?.parts ?? []).filter((x: Qualquer) => !x?.thought).map((x: Qualquer) => x?.text ?? "").join("").trim();
-    const u = d?.usageMetadata ?? {};
-    console.log("[importar]", p.alvo, m, cand?.finishReason, JSON.stringify(u));
     // Um 200 vazio não é "não há nada" — passa ao modelo seguinte.
     if (!texto) { motivos.push(`${cand?.finishReason || d?.promptFeedback?.blockReason || "vazio"} (${m})`); return null; }
     const res = normalizar(extrairJson(texto), p.alvo);
     if (!res) { motivos.push(`resposta ilegível (${m})`); return null; }
-    return {
-      ...res,
-      modelo: m,
-      uso: { entrada: u.promptTokenCount ?? null, saida: (u.candidatesTokenCount ?? 0) + (u.thoughtsTokenCount ?? 0) },
-    };
+    return { ...res, modelo: m };
   };
 
   const tentados = new Set<string>();
@@ -341,6 +485,58 @@ async function analisar(p: Pedido, key: string) {
   );
 }
 
+async function analisarClaude(p: Pedido, key: string, reg: Registo) {
+  reg.modelo = CLAUDE_MODELO;
+  const content: Anthropic.ContentBlockParam[] = [];
+  p.ficheiros.forEach((f, i) => {
+    content.push({ type: "text", text: `Documento ${i + 1}: ${f.nome}` });
+    if (f.tipo === "application/pdf") content.push({ type: "document", title: f.nome, source: { type: "base64", media_type: "application/pdf", data: f.dados } });
+    else if (f.tipo === "text/plain") content.push({ type: "text", text: textoDoc(f.nome, f.dados) });
+    else content.push({ type: "image", source: { type: "base64", media_type: f.tipo, data: f.dados } });
+  });
+  content.push({ type: "text", text: contextoDe(p) });
+
+  const client = new Anthropic({ apiKey: key, timeout: PRAZO_MS, maxRetries: 1 });
+  let msg;
+  try {
+    const stream = client.messages.stream({
+      model: CLAUDE_MODELO,
+      max_tokens: 16000,
+      output_config: { effort: CLAUDE_EFFORT, format: zodOutputFormat(p.alvo === "conta" ? ResultadoConta : ResultadoPenas) },
+      system: systemDe(p),
+      messages: [{ role: "user", content }],
+    });
+    msg = await stream.finalMessage();
+  } catch (e) {
+    reg.tentativas.push({ modelo: CLAUDE_MODELO, estado: e instanceof Anthropic.APIError ? (e.status ?? "erro") : "erro" });
+    throw e;
+  }
+  const uso = { entrada: msg.usage.input_tokens ?? 0, saida: msg.usage.output_tokens ?? 0, pensamento: 0 };
+  somarUso(reg, uso);
+  reg.tentativas.push({ modelo: CLAUDE_MODELO, estado: msg.stop_reason ?? 200, uso });
+  console.log("[importar]", p.alvo, msg.model, msg.stop_reason, JSON.stringify(msg.usage));
+  if (msg.stop_reason === "refusal") throw new ErroAnalise("O Claude recusou analisar estes documentos. Experimenta com o Gemini.", 422);
+  if (msg.stop_reason === "max_tokens") throw new ErroAnalise("Resposta demasiado longa — tenta com menos documentos de cada vez.", 422);
+  const res = normalizar(msg.parsed_output, p.alvo);
+  if (!res) throw new ErroAnalise("O Claude não devolveu um resultado válido. Tenta outra vez.", 502);
+  return { ...res, modelo: CLAUDE_MODELO };
+}
+
+/* Mensagem e estado HTTP para o utilizador (e para o registo). */
+function erroInfo(e: unknown): { status: number; msg: string } {
+  if (e instanceof ErroAnalise) return { status: e.status, msg: e.message };
+  if (e instanceof Anthropic.AuthenticationError) return { status: 500, msg: "A chave ANTHROPIC_API_KEY foi recusada pela Anthropic." };
+  if (e instanceof Anthropic.PermissionDeniedError) return { status: 500, msg: "A chave da Anthropic não tem acesso ao Claude Haiku." };
+  if (e instanceof Anthropic.RateLimitError) return { status: 429, msg: "Limite de pedidos do Claude atingido — tenta daqui a um minuto." };
+  if (e instanceof Anthropic.BadRequestError) return { status: 400, msg: "A Anthropic recusou o pedido: " + e.message };
+  if (e instanceof Anthropic.APIConnectionTimeoutError) return { status: 504, msg: "A análise demorou demasiado. Tenta com menos documentos de cada vez." };
+  if (e instanceof Anthropic.APIConnectionError) return { status: 502, msg: "Não foi possível contactar a Anthropic." };
+  if (e instanceof Anthropic.APIError) return { status: 502, msg: `Erro da Anthropic (${e.status ?? "?"}): ${e.message}` };
+  // Ex.: a resposta do Claude não validou contra o schema (o SDK lança AnthropicError).
+  if (e instanceof Anthropic.AnthropicError) return { status: 502, msg: "O Claude devolveu uma resposta num formato inesperado. Tenta outra vez." };
+  return { status: 500, msg: "Erro inesperado: " + (e instanceof Error ? e.message : String(e)) };
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   if (req.method !== "POST") return json({ error: "Método não suportado" }, 405);
@@ -354,21 +550,43 @@ Deno.serve(async (req: Request) => {
     return json({ error: "Não foi possível validar o acesso" }, 502);
   }
 
-  const key = Deno.env.get("GEMINI_API_KEY");
-  if (!key) return json({ error: "Falta configurar o segredo GEMINI_API_KEY (Supabase → Edge Functions → Secrets)." }, 500);
-
   let corpo: unknown;
   try { corpo = await req.json(); } catch (_e) { return json({ error: "Pedido inválido (JSON)" }, 400); }
   const v = Pedido.safeParse(corpo);
   if (!v.success) return json({ error: "Pedido inválido: " + v.error.issues.map((i) => i.path.join(".") + " " + i.message).join("; ") }, 400);
-  const tamanho = v.data.ficheiros.reduce((s, f) => s + f.dados.length, 0);
+  const p = v.data;
+  const tamanho = p.ficheiros.reduce((s, f) => s + f.dados.length, 0);
   if (tamanho > MAX_CARACTERES_FICHEIROS) return json({ error: "Ficheiros demasiado grandes — envia menos de cada vez." }, 413);
 
+  // A partir daqui cada pedido fica no registo central, corra bem ou mal.
+  const t0 = Date.now(), reg = novoRegisto(), quem = emailDoJwt(authorization);
+  if (p.motor === "claude") reg.modelo = CLAUDE_MODELO;
+  const detalhe: Record<string, unknown> = {
+    alvo: p.alvo, motor: p.motor, funcionalidade: p.alvo,
+    ficheiros: p.ficheiros.length, tipos: [...new Set(p.ficheiros.map((f) => f.tipo))],
+    kb: Math.round(tamanho * 0.75 / 1024), existentes: p.existentes.length, com_notas: !!p.notas,
+  };
+  const registar = (estado: "ok" | "erro", extra: Record<string, unknown>, erro?: string) =>
+    registarIaUso({ estado, funcionalidade: p.alvo, reg, ms: Date.now() - t0, quem, erro, detalhe: { ...detalhe, ...extra } });
+
+  const keyNome = p.motor === "claude" ? "ANTHROPIC_API_KEY" : "GEMINI_API_KEY";
+  const key = Deno.env.get(keyNome);
+  if (!key) {
+    const msg = `Falta configurar o segredo ${keyNome} (Supabase → Edge Functions → Secrets).`;
+    await registar("erro", { passo: "sem_chave" }, msg);
+    return json({ error: msg }, 500);
+  }
+
   try {
-    return json(await analisar(v.data, key));
+    const res = p.motor === "claude" ? await analisarClaude(p, key, reg) : await analisarGemini(p, key, reg);
+    const porAcao: Record<string, number> = {};
+    for (const x of res.propostas) porAcao[x.acao] = (porAcao[x.acao] ?? 0) + 1;
+    await registar("ok", { propostas: res.propostas.length, por_acao: porAcao, avisos: res.avisos.length, com_saldo: !!res.saldo_documento });
+    return json({ ...res, uso: { entrada: reg.uso.entrada, saida: reg.uso.saida + reg.uso.pensamento } });
   } catch (e) {
-    if (e instanceof ErroAnalise) return json({ error: e.message }, e.status);
-    console.error("[importar] erro inesperado", e);
-    return json({ error: "Erro inesperado: " + (e instanceof Error ? e.message : String(e)) }, 500);
+    const { status, msg } = erroInfo(e);
+    if (!(e instanceof ErroAnalise)) console.error("[importar] erro", e);
+    await registar("erro", { passo: "analise" }, msg);
+    return json({ error: msg }, status);
   }
 });

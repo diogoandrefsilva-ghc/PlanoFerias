@@ -609,10 +609,11 @@ async function saveDef() {
 }
 
 /* ---------- IMPORTAÇÃO COM IA ----------
-   Fluxo: escolher documentos → a Edge Function (Gemini) devolve propostas
-   (criar / corrigir / ok) → revisão aqui, com pré-visualização do saldo →
-   só as propostas marcadas são gravadas. Cada alvo (conta de férias /
-   Edenred Penas) tem o seu botão e o seu prompt, para não se misturarem. */
+   Fluxo: escolher documentos → a Edge Function (Gemini ou Claude Haiku,
+   à escolha em cada importação) devolve propostas (criar / corrigir / ok)
+   → revisão aqui, com pré-visualização do saldo → só as propostas marcadas
+   são gravadas. Cada alvo (conta de férias / Edenred Penas) tem o seu botão
+   e o seu prompt, para não se misturarem. */
 const IMP_MAX_FILES = 10, IMP_MAX_BYTES = 12 * 1024 * 1024, IMP_IMG_MAX = 2576;
 const IMP_ALVO = { conta: "Conta de férias", penas: "Edenred Penas" };
 const IMP_HINT = {
@@ -621,7 +622,15 @@ const IMP_HINT = {
 };
 const TIPO_LBL = { contribuicao: "Contribuição", receita: "Receita", despesa: "Despesa", carregamento: "Carregamento", pagamento: "Pagamento" };
 const ISO_RE = /^\d{4}-\d{2}-\d{2}$/;
+const IMP_MOTOR = { gemini: "Gemini (Google)", claude: "Claude Haiku (Anthropic)" };
 let IMP = null; // { alvo, files, res, props, busy, done }
+// Motor escolhido: fica o último usado enquanto a app estiver aberta.
+let impMotor = "gemini";
+function setImpMotor(m) {
+  impMotor = IMP_MOTOR[m] ? m : "gemini";
+  document.querySelectorAll("#segMotor button").forEach(b => b.classList.toggle("on", b.dataset.motor === impMotor));
+  document.getElementById("impPriv").textContent = "Os documentos são enviados ao " + IMP_MOTOR[impMotor] + " só para esta análise. Nada é gravado sem confirmares.";
+}
 
 function openImport(alvo) {
   // Reabrir o mesmo alvo a meio (análise a correr ou por rever) retoma onde estava.
@@ -633,7 +642,7 @@ function openImport(alvo) {
   }
   document.getElementById("impAlvo").textContent = IMP_ALVO[alvo];
   document.getElementById("impHint").textContent = IMP_HINT[alvo];
-  renderImpFiles(); show("ovImport");
+  setImpMotor(impMotor); renderImpFiles(); show("ovImport");
 }
 function impStep(n) {
   document.getElementById("impStep1").style.display = n === 1 ? "block" : "none";
@@ -715,7 +724,7 @@ async function impAnalisar() {
   setState("busy", "A analisar…");
   try {
     const payload = {
-      alvo: imp.alvo, hoje: todayISO(), quem_importa: myProfile?.pessoa || "Diogo",
+      alvo: imp.alvo, motor: impMotor, hoje: todayISO(), quem_importa: myProfile?.pessoa || "Diogo",
       notas: document.getElementById("impNotas").value.trim(),
       saldo_app_hoje: imp.alvo === "conta" ? calc(buildLedger()).saldoHoje : penaBalAt(DATA.penas, todayISO()),
       existentes: impExistentes(imp.alvo),
@@ -1022,6 +1031,7 @@ function bindEvents() {
   document.getElementById("btnImpPenas").onclick = () => openImport("penas");
   document.getElementById("impFiles").onchange = e => { const fs = [...e.target.files]; e.target.value = ""; impAddFiles(fs); };
   document.getElementById("btnImpAnalisar").onclick = impAnalisar;
+  document.querySelectorAll("#segMotor button").forEach(b => b.onclick = () => { if (!IMP || !IMP.busy) setImpMotor(b.dataset.motor); });
   document.getElementById("btnImpVoltar").onclick = () => impStep(1);
   document.getElementById("btnImpAplicar").onclick = impAplicar;
 

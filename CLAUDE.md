@@ -23,10 +23,11 @@ GitHub nem `localStorage` como fonte de dados.
 - `db/` — SQL do Supabase (`schema.sql`, `functions.sql`, `policies.sql`, `seed_migration.sql`)
   + `db/README.md` com os passos de setup.
 - `supabase/functions/planoferias-importar/` — Edge Function (Deno/TypeScript) da **importação com
-  IA**: recebe documentos + movimentos existentes, chama o **Gemini** e devolve propostas
-  (criar/corrigir/ok). Não grava nada — a revisão e a gravação ficam em `js/app.js` (secção
-  "IMPORTAÇÃO COM IA"). Usa o segredo `GEMINI_API_KEY` já existente no Supabase (partilhado com
-  as outras apps); ver `db/README.md`.
+  IA**: recebe documentos + movimentos existentes, chama o **Gemini** ou o **Claude Haiku** (à
+  escolha do utilizador em cada importação) e devolve propostas (criar/corrigir/ok). Não grava
+  nada nas tabelas da app — a revisão e a gravação ficam em `js/app.js` (secção "IMPORTAÇÃO COM
+  IA"). Usa os segredos `GEMINI_API_KEY` / `ANTHROPIC_API_KEY` já existentes no Supabase e **grava
+  cada análise no registo central `ia_uso.registos`** (ver `db/README.md` e `db/ia_uso.sql`).
   Se mexeres nela, volta a publicá-la (`supabase functions deploy planoferias-importar`).
 - `sw.js` — service worker (cache PWA).
 - Não mexer: `apple-touch-icon.png`, `manifest.json`.
