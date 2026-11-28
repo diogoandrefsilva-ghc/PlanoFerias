@@ -218,4 +218,20 @@ export const API = {
     const { error } = await must().from("sims").delete().neq("id", 0);
     throwErr(error, "Não foi possível limpar as simulações");
   },
+
+  /* ---------- importação com IA (Edge Function planoferias-importar) ----------
+     Só analisa e devolve propostas — não grava nada. Ver
+     supabase/functions/planoferias-importar/index.ts. */
+  async analisarDocumentos(payload) {
+    const { data, error } = await must().functions.invoke("planoferias-importar", { body: payload });
+    if (error) {
+      let msg = error.message || "Erro na análise";
+      try { const j = await error.context?.json?.(); if (j?.error || j?.message) msg = j.error || j.message; } catch (_) { /* resposta sem JSON */ }
+      if (error.context?.status === 404) msg = "A função de importação ainda não está publicada no Supabase (ver db/README.md)";
+      if (error.name === "FunctionsFetchError") msg = "Não foi possível contactar a função de importação";
+      throw new Error(msg);
+    }
+    if (data?.error) throw new Error(data.error);
+    return data;
+  },
 };
