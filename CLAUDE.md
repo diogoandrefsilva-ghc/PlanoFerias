@@ -22,6 +22,11 @@ GitHub nem `localStorage` como fonte de dados.
   ligação de eventos. Sem `localStorage`/GitHub — os dados só existem no Supabase.
 - `db/` — SQL do Supabase (`schema.sql`, `functions.sql`, `policies.sql`, `seed_migration.sql`)
   + `db/README.md` com os passos de setup.
+- `supabase/functions/planoferias-importar/` — Edge Function (Deno/TypeScript) da **importação com
+  IA**: recebe documentos + movimentos existentes, chama o Claude e devolve propostas
+  (criar/corrigir/ok). Não grava nada — a revisão e a gravação ficam em `js/app.js` (secção
+  "IMPORTAÇÃO COM IA"). Precisa do segredo `ANTHROPIC_API_KEY` no Supabase; ver `db/README.md`.
+  Se mexeres nela, volta a publicá-la (`supabase functions deploy planoferias-importar`).
 - `sw.js` — service worker (cache PWA).
 - Não mexer: `apple-touch-icon.png`, `manifest.json`.
 

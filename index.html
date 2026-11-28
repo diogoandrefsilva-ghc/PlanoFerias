@@ -298,6 +298,55 @@ td.datecell{white-space:nowrap;font-variant-numeric:tabular-nums;width:1%;font-w
 .gatecard{max-width:420px;margin:14vh auto 0;padding:32px 26px;text-align:center}
 .gatecard h1{font-size:22px;margin-bottom:8px}
 .gatecard p{font-size:13.5px;color:var(--ink3);margin-bottom:22px}
+
+/* IMPORTAÇÃO COM IA */
+.impalvo{display:inline-flex;align-items:center;font-size:12px;font-weight:700;padding:3px 10px;border-radius:999px;background:var(--diogoBg);color:var(--diogo);margin-bottom:10px}
+.field .dropzone{display:flex;align-items:center;justify-content:center;gap:8px;min-height:64px;padding:14px;margin:0;border:1.5px dashed rgba(21,48,42,.25);border-radius:14px;
+  background:var(--card);color:var(--ink2);font-weight:600;font-size:14px;text-transform:none;letter-spacing:0;cursor:pointer;text-align:center}
+.field .dropzone:active{background:var(--paper2)}
+.impfile{display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid var(--line2);border-radius:12px;background:var(--card);margin-top:8px}
+.impfile img,.impfile .ic{width:40px;height:40px;border-radius:8px;object-fit:cover;object-position:top;flex:none;background:var(--paper2);display:grid;place-items:center;font-size:11px;font-weight:700;color:var(--ink3)}
+.impfile .t{flex:1;min-width:0;font-size:13px;line-height:1.25}
+.impfile .t b{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.impfile .t span{font-size:11.5px;color:var(--ink3)}
+.impfile .x{width:34px;height:34px;border-radius:9px;color:var(--neg);font-size:20px;flex:none}
+.imperr{color:var(--neg);font-size:13px;margin-top:10px;font-weight:500}
+.imperr:empty{display:none}
+.spin{width:14px;height:14px;border:2px solid rgba(246,241,231,.35);border-top-color:var(--paper);border-radius:50%;display:inline-block;animation:rot .8s linear infinite}
+@keyframes rot{to{transform:rotate(360deg)}}
+.impres{font-size:13.5px;color:var(--ink2)}
+.callout ul{margin:6px 0 0 18px}.callout li{margin-top:2px}
+.callout .hint{color:inherit;opacity:.85}
+.impgroup{font-size:11px;text-transform:uppercase;letter-spacing:.06em;font-weight:700;color:var(--ink3);margin:18px 2px 8px}
+.impcard{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:11px 12px;margin-bottom:8px;box-shadow:var(--shadow);transition:opacity .15s}
+.impcard.off{opacity:.5}
+.imphead{display:flex;align-items:center;gap:7px;cursor:pointer;min-width:0}
+.imphead input{width:20px;height:20px;accent-color:var(--ink);flex:none;margin:0}
+.imphead .d{font-size:12px;color:var(--ink3);font-variant-numeric:tabular-nums;flex:1;min-width:0}
+.imphead .v{font-family:'Fraunces',serif;font-weight:600;white-space:nowrap;flex:none;font-size:14px}
+.impname{margin:4px 0 0 27px;font-weight:600;font-size:14px;line-height:1.3;word-break:break-word}
+.imphead .v.pos{color:var(--pos)} .imphead .v.neg{color:var(--neg)}
+.badge{font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;padding:2px 7px;border-radius:999px;flex:none;white-space:nowrap}
+.badge.new{background:var(--posBg);color:var(--pos)} .badge.fix{background:rgba(190,142,58,.16);color:#8a6420}
+.badge.info{background:var(--paper2);color:var(--ink3)} .badge.mid{background:var(--diogoBg);color:var(--diogo)} .badge.low{background:var(--negBg);color:var(--neg)}
+.impsub,.impdiff,.impwhy,.impnote,.impcard .linkbtn,.impedit{margin-left:27px}
+.impsub{font-size:12px;color:var(--ink2);margin-top:2px}
+.impdiff{font-size:12px;margin-top:6px;padding:6px 9px;border-radius:9px;background:var(--paper)}
+.impdiff span{color:var(--ink3)} .impdiff s{color:var(--ink3)}
+.impwhy{font-size:11.5px;color:var(--ink3);margin-top:5px;line-height:1.35}
+.impnote{font-size:11.5px;color:var(--neg);margin-top:4px;font-weight:500}
+.linkbtn{font-size:12px;font-weight:600;color:var(--diogo);padding:6px 0 0}
+.impedit{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;margin-top:8px}
+.impedit input,.impedit select{font-family:inherit;font-size:16px;height:42px;padding:0 10px;border:1px solid var(--line);border-radius:10px;
+  background:var(--paper);color:var(--ink);min-width:0;width:100%;-webkit-appearance:none;appearance:none}
+.impedit .full{grid-column:1/-1}
+.impoks{margin-top:14px}
+.impoks summary{font-size:11px;text-transform:uppercase;letter-spacing:.06em;font-weight:700;color:var(--ink3);cursor:pointer;padding:4px 2px}
+.impok{font-size:12.5px;padding:7px 2px;border-bottom:1px dashed var(--line2);color:var(--ink2)}
+.impok .d{color:var(--ink3);font-variant-numeric:tabular-nums}
+.impok .v{float:right;font-family:'Fraunces',serif;font-weight:600}
+.impactions{position:sticky;bottom:calc(-22px - env(safe-area-inset-bottom));margin:14px -20px calc(-22px - env(safe-area-inset-bottom));
+  padding:12px 20px calc(14px + env(safe-area-inset-bottom));background:linear-gradient(rgba(246,241,231,.85),var(--paper) 30%);z-index:2}
 @media(max-width:720px){
   .g3,.g4{grid-template-columns:1fr 1fr}.reforco-out,.cmp{grid-template-columns:1fr}
   .brand h1{font-size:17px}.big{font-size:21px}
@@ -447,6 +496,7 @@ td.datecell{white-space:nowrap;font-variant-numeric:tabular-nums;width:1%;font-w
         <option value="despesa">Despesas</option>
       </select>
       <button class="btn sm" id="btnPast">Mostrar anteriores</button>
+      <button class="btn sm" id="btnImpConta">✨ Importar</button>
     </div>
     <div class="tablewrap">
       <table id="movTable">
@@ -558,6 +608,7 @@ td.datecell{white-space:nowrap;font-variant-numeric:tabular-nums;width:1%;font-w
   <!-- EDENRED PENAS -->
   <section class="panel" id="p-penas">
     <div class="section-title"><h2>Edenred Penas</h2><div class="ln"></div>
+      <button class="btn sm" id="btnImpPenas">✨ Importar</button>
       <button class="btn sm" id="btnAddPena">+ Movimento</button></div>
     <div class="toolbar">
       <button class="btn sm" id="btnPastPena">Mostrar anteriores</button>
@@ -677,6 +728,37 @@ td.datecell{white-space:nowrap;font-variant-numeric:tabular-nums;width:1%;font-w
     <button class="btn primary full" id="btnSavePena">Guardar</button>
   </div>
   <button class="btn ghost full" id="btnDelPena" style="color:var(--neg);margin-top:8px;display:none">Eliminar</button>
+</div></div>
+
+<!-- MODAL IMPORTAÇÃO COM IA (um único modal; o alvo — conta / Edenred — vem do botão que o abriu) -->
+<div class="overlay" id="ovImport"><div class="modal">
+  <div class="mh"><h3>Importar com IA</h3><button class="x" data-close>×</button></div>
+  <span class="impalvo" id="impAlvo">Conta de férias</span>
+  <div id="impStep1">
+    <p class="hint" id="impHint" style="margin:0 0 14px"></p>
+    <div class="field">
+      <label>Documentos</label>
+      <label class="dropzone" for="impFiles">📎 Escolher imagens, PDF ou CSV</label>
+      <input type="file" id="impFiles" multiple accept="image/*,application/pdf,.pdf,.csv,.txt,text/csv,text/plain" style="display:none">
+      <div id="impFileList"></div>
+    </div>
+    <div class="field">
+      <label>Notas para a IA (opcional)</label>
+      <textarea id="impNotas" placeholder="ex.: a mensalidade de novembro teve um extra de atividades"></textarea>
+    </div>
+    <button class="btn primary full" id="btnImpAnalisar" disabled>✨ Analisar</button>
+    <p class="hint" style="margin-top:10px">Os documentos são enviados ao Claude (Anthropic) só para esta análise. Nada é gravado sem confirmares.</p>
+  </div>
+  <div id="impStep2" style="display:none">
+    <div id="impResumo"></div>
+    <div class="callout" id="impRecon" style="display:none"></div>
+    <div id="impList"></div>
+    <div class="impactions row2">
+      <button class="btn ghost full" id="btnImpVoltar">← Voltar</button>
+      <button class="btn primary full" id="btnImpAplicar">Aplicar</button>
+    </div>
+  </div>
+  <p class="imperr" id="impErr"></p>
 </div></div>
 
 <div class="toast" id="toast"></div>

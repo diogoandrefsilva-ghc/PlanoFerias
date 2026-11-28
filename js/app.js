@@ -325,8 +325,8 @@ function renderQuick() {
 function aplicarRef() { const btn = document.getElementById("btnAplicarRef"); if (!btn._v) return; openReforcoMov(btn._v.total); }
 
 /* ---------- EDENRED PENAS ---------- */
-function penaCompute() {
-  const ms = [...DATA.penas].sort((a, b) => a.data < b.data ? -1 : a.data > b.data ? 1 : 0);
+function penaCompute(arr) {
+  const ms = [...(arr || DATA.penas)].sort((a, b) => a.data < b.data ? -1 : a.data > b.data ? 1 : 0);
   let bal = 0; const ledger = [], tops = [];
   for (const m of ms) {
     const fer = m.valor < 0 ? Math.max(0, Math.min(Math.abs(m.valor), +m.ferias || 0)) : 0;
@@ -338,9 +338,9 @@ function penaCompute() {
   return { ledger, tops };
 }
 function penaLedger() { return penaCompute().ledger; }
-function penaBalBefore(dateISO, excludeId) {
+function penaBalBefore(dateISO, excludeId, arr) {
   let bal = 0;
-  [...DATA.penas].filter(m => m.id !== excludeId).sort((a, b) => a.data < b.data ? -1 : a.data > b.data ? 1 : 0)
+  [...(arr || DATA.penas)].filter(m => m.id !== excludeId).sort((a, b) => a.data < b.data ? -1 : a.data > b.data ? 1 : 0)
     .forEach(m => { if (m.data <= dateISO) { const fer = m.valor < 0 ? Math.max(0, +m.ferias || 0) : 0; bal = r2(bal + m.valor + fer); } });
   return bal;
 }
@@ -608,6 +608,357 @@ async function saveDef() {
   } catch (e) { setState("err", "Erro ao guardar"); toast("Erro: " + e.message); }
 }
 
+/* ---------- IMPORTAÇÃO COM IA ----------
+   Fluxo: escolher documentos → a Edge Function (Claude) devolve propostas
+   (criar / corrigir / ok) → revisão aqui, com pré-visualização do saldo →
+   só as propostas marcadas são gravadas. Cada alvo (conta de férias /
+   Edenred Penas) tem o seu botão e o seu prompt, para não se misturarem. */
+const IMP_MAX_FILES = 10, IMP_MAX_BYTES = 15 * 1024 * 1024, IMP_IMG_MAX = 2576;
+const IMP_ALVO = { conta: "Conta de férias", penas: "Edenred Penas" };
+const IMP_HINT = {
+  conta: "Capturas da app do banco com os movimentos da conta de férias, extrato em PDF ou CSV. A IA compara com o que está registado e propõe correções e movimentos novos.",
+  penas: "Capturas dos movimentos da app Edenred, faturas ou recibos do colégio (imagem ou PDF). A IA compara com o registo do Edenred Penas.",
+};
+const TIPO_LBL = { contribuicao: "Contribuição", receita: "Receita", despesa: "Despesa", carregamento: "Carregamento", pagamento: "Pagamento" };
+const ISO_RE = /^\d{4}-\d{2}-\d{2}$/;
+let IMP = null; // { alvo, files, res, props, busy, done }
+
+function openImport(alvo) {
+  // Reabrir o mesmo alvo a meio (análise a correr ou por rever) retoma onde estava.
+  if (!(IMP && IMP.alvo === alvo && !IMP.done && (IMP.busy || IMP.res || IMP.files.length))) {
+    IMP = { alvo, files: [], res: null, props: [], busy: false, done: false, failed: false };
+    document.getElementById("impNotas").value = "";
+    document.getElementById("btnImpAnalisar").innerHTML = "✨ Analisar";
+    impStep(1);
+  }
+  document.getElementById("impAlvo").textContent = IMP_ALVO[alvo];
+  document.getElementById("impHint").textContent = IMP_HINT[alvo];
+  renderImpFiles(); show("ovImport");
+}
+function impStep(n) {
+  document.getElementById("impStep1").style.display = n === 1 ? "block" : "none";
+  document.getElementById("impStep2").style.display = n === 2 ? "block" : "none";
+  document.getElementById("impErr").textContent = "";
+}
+
+/* ---- ficheiros ---- */
+function readAsDataURL(f) { return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error || new Error("não foi possível ler")); r.readAsDataURL(f); }); }
+function readAsText(f) { return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error || new Error("não foi possível ler")); r.readAsText(f); }); }
+/* Reconverte qualquer imagem (inclui HEIC no Safari) para JPEG, no máximo
+   IMP_IMG_MAX px no lado maior (resolução máxima que o modelo aproveita). */
+function imgToJpeg(file) {
+  return new Promise((res, rej) => {
+    const url = URL.createObjectURL(file), img = new Image();
+    img.onload = () => {
+      try {
+        const k = Math.min(1, IMP_IMG_MAX / Math.max(img.naturalWidth, img.naturalHeight));
+        const w = Math.max(1, Math.round(img.naturalWidth * k)), h = Math.max(1, Math.round(img.naturalHeight * k));
+        const c = document.createElement("canvas"); c.width = w; c.height = h;
+        const ctx = c.getContext("2d"); ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, w, h); ctx.drawImage(img, 0, 0, w, h);
+        const dataUrl = c.toDataURL("image/jpeg", 0.88);
+        res({ tipo: "image/jpeg", dados: dataUrl.slice(dataUrl.indexOf(",") + 1), thumb: dataUrl });
+      } catch (e) { rej(e); } finally { URL.revokeObjectURL(url); }
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); rej(new Error("formato de imagem não suportado")); };
+    img.src = url;
+  });
+}
+const impBytes = (it) => it.tipo === "text/plain" ? it.dados.length : Math.round(it.dados.length * 0.75);
+async function impAddFiles(list) {
+  const imp = IMP; if (!imp) return;
+  for (const f of list) {
+    const nome = f.name || "ficheiro";
+    if (imp.files.length >= IMP_MAX_FILES) { toast("Máximo de " + IMP_MAX_FILES + " ficheiros de cada vez"); break; }
+    try {
+      let it;
+      if (f.type.startsWith("image/") || /\.(heic|heif|jpe?g|png|webp|gif)$/i.test(nome)) it = await imgToJpeg(f);
+      else if (f.type === "application/pdf" || /\.pdf$/i.test(nome)) {
+        if (f.size > 10 * 1024 * 1024) throw new Error("PDF maior que 10 MB");
+        const u = await readAsDataURL(f); it = { tipo: "application/pdf", dados: u.slice(u.indexOf(",") + 1) };
+      } else if (f.type.startsWith("text/") || /\.(csv|tsv|txt)$/i.test(nome)) {
+        if (f.size > 1024 * 1024) throw new Error("ficheiro de texto maior que 1 MB");
+        it = { tipo: "text/plain", dados: await readAsText(f) };
+      } else throw new Error("tipo não suportado (usa imagem, PDF ou CSV)");
+      it.nome = nome; it.bytes = impBytes(it);
+      if (imp.files.reduce((s, x) => s + x.bytes, 0) + it.bytes > IMP_MAX_BYTES) { toast("Ficheiros demasiado grandes — envia menos de cada vez"); break; }
+      imp.files.push(it);
+    } catch (e) { toast(nome + ": " + e.message); }
+  }
+  if (IMP === imp) renderImpFiles();
+}
+function renderImpFiles() {
+  const host = document.getElementById("impFileList");
+  host.innerHTML = IMP.files.map((f, i) => {
+    const ic = f.thumb ? '<img src="' + f.thumb + '" alt="">' : '<span class="ic">' + (f.tipo === "application/pdf" ? "PDF" : "TXT") + "</span>";
+    const kb = f.bytes < 1024 * 1024 ? Math.max(1, Math.round(f.bytes / 1024)) + " KB" : (f.bytes / 1048576).toFixed(1) + " MB";
+    return '<div class="impfile">' + ic + '<div class="t"><b>' + esc(f.nome) + "</b><span>" + kb + '</span></div><button type="button" class="x" data-rmf="' + i + '" title="Remover">×</button></div>';
+  }).join("");
+  host.querySelectorAll("[data-rmf]").forEach(b => b.onclick = () => { IMP.files.splice(+b.dataset.rmf, 1); renderImpFiles(); });
+  const btn = document.getElementById("btnImpAnalisar");
+  if (!IMP.busy) btn.disabled = !IMP.files.length;
+}
+
+/* ---- contexto enviado à IA ---- */
+function penaBalAt(arr, dateISO) { let b = 0; penaCompute(arr).ledger.forEach(m => { if (m.data <= dateISO) b = m.saldo; }); return r2(b); }
+function impExistentes(alvo) {
+  if (alvo === "conta") return buildLedger().map(m => ({ id: String(m.id), data: m.data, descricao: m.descricao, valor: m.valor, tipo: m.tipo, pessoa: m.pessoa || "Comum", auto: !!m.auto, saldo: m.saldo }));
+  return penaLedger().map(m => ({ id: String(m.id), data: m.data, descricao: m.obs, tipo: m.valor >= 0 ? "carregamento" : "pagamento",
+    valor_total: r2(Math.abs(m.valor)), parte_conta_ferias: m.ferias, parte_edenred: r2(Math.abs(m.edenred)),
+    base: typeof m.base === "number" ? m.base : null, itens: m.itens || [], saldo_edenred: m.saldo }));
+}
+async function impAnalisar() {
+  const imp = IMP; if (!imp || imp.busy || !imp.files.length) return;
+  imp.busy = true;
+  const btn = document.getElementById("btnImpAnalisar"), err = document.getElementById("impErr"), t0 = Date.now();
+  const tick = () => { if (IMP === imp) btn.innerHTML = '<span class="spin"></span> A analisar… ' + Math.round((Date.now() - t0) / 1000) + " s"; };
+  btn.disabled = true; err.textContent = ""; tick(); const iv = setInterval(tick, 1000);
+  setState("busy", "A analisar…");
+  try {
+    const payload = {
+      alvo: imp.alvo, hoje: todayISO(), quem_importa: myProfile?.pessoa || "Diogo",
+      notas: document.getElementById("impNotas").value.trim(),
+      saldo_app_hoje: imp.alvo === "conta" ? calc(buildLedger()).saldoHoje : penaBalAt(DATA.penas, todayISO()),
+      existentes: impExistentes(imp.alvo),
+      ficheiros: imp.files.map(f => ({ nome: f.nome, tipo: f.tipo, dados: f.dados })),
+    };
+    const res = await API.analisarDocumentos(payload);
+    imp.res = res; imp.props = impPrepare(res, imp.alvo); imp.failed = false;
+    setState("ok", "Sincronizado");
+    if (IMP === imp) { impStep(2); renderImpReview(); }
+  } catch (e) {
+    setState("err", "Erro na análise");
+    toast("Erro: " + e.message);
+    if (IMP === imp) err.textContent = e.message;
+  } finally {
+    clearInterval(iv); imp.busy = false;
+    if (IMP === imp) { btn.innerHTML = "✨ Analisar"; btn.disabled = !imp.files.length; }
+  }
+}
+
+/* ---- propostas ---- */
+function impFindRef(alvo, refId) {
+  if (refId == null || refId === "") return null;
+  const id = String(refId);
+  if (alvo === "penas") return DATA.penas.find(x => String(x.id) === id) || null;
+  return DATA.movimentos.find(x => String(x.id) === id) || buildLedger().find(x => x.auto && String(x.id) === id) || null;
+}
+const impFmtD = (iso) => !ISO_RE.test(iso || "") ? "?" : iso.slice(0, 4) === todayISO().slice(0, 4) ? fmtDayMonth(iso) : fmtDate(iso);
+const impSigned = (alvo, o) => (alvo === "conta" ? o.tipo === "despesa" : o.tipo === "pagamento") ? -o.valor : o.valor;
+function impItens(its) { return (Array.isArray(its) ? its : []).filter(i => i && i.d && !isNaN(+i.v) && Math.abs(+i.v) > 0.005).map(i => ({ d: String(i.d), v: r2(+i.v) })); }
+/* Diferenças entre o registo existente e a proposta: [[campo, antes, depois], ...] */
+function impDiff(alvo, o) {
+  const ex = o.ex, d = []; if (!ex || ex.auto) return d;
+  const nv = impSigned(alvo, o);
+  if (ex.data !== o.data) d.push(["Data", fmtDate(ex.data), fmtDate(o.data)]);
+  if (Math.abs(ex.valor - nv) > 0.005) d.push([alvo === "penas" ? "Total" : "Valor", fmt(ex.valor), fmt(nv)]);
+  const exDesc = alvo === "penas" ? ex.obs : ex.descricao;
+  if (exDesc !== o.descricao) d.push(["Descrição", exDesc, o.descricao]);
+  if (alvo === "conta") {
+    if (ex.tipo !== o.tipo) d.push(["Tipo", TIPO_LBL[ex.tipo], TIPO_LBL[o.tipo]]);
+    if ((ex.pessoa || "Comum") !== o.pessoa) d.push(["Pessoa", ex.pessoa || "Comum", o.pessoa]);
+  } else {
+    const fi = (its) => its.length ? its.map(i => i.d + " " + (i.v < 0 ? "−" : "+") + fmt(Math.abs(i.v))).join(", ") : "—";
+    if (o.itens.length && JSON.stringify(impItens(ex.itens)) !== JSON.stringify(o.itens)) d.push(["Itens", fi(impItens(ex.itens)), fi(o.itens)]);
+    if (o.ferias != null && Math.abs((+ex.ferias || 0) - o.ferias) > 0.005) d.push(["Conta de férias", fmt(+ex.ferias || 0), fmt(o.ferias)]);
+  }
+  return d;
+}
+function impPrepare(res, alvo) {
+  const usados = new Set();
+  const tipos = alvo === "conta" ? ["contribuicao", "receita", "despesa"] : ["carregamento", "pagamento"];
+  return (res.propostas || []).map((p, k) => {
+    const o = {
+      k, acao: p.acao, refId: p.ref_id == null ? null : String(p.ref_id), data: String(p.data || ""), descricao: String(p.descricao || "").trim(),
+      valor: r2(Math.abs(+p.valor || 0)), tipo: tipos.includes(p.tipo) ? p.tipo : tipos[tipos.length - 1],
+      pessoa: ["Diogo", "Margarida", "Comum"].includes(p.pessoa) ? p.pessoa : "Comum",
+      itens: impItens(p.itens), ferias: p.ferias == null || isNaN(+p.ferias) ? null : r2(Math.max(0, +p.ferias)),
+      motivo: p.motivo || "", origem: p.origem || "", conf: p.confianca || "media", nota: "", sel: false, open: false,
+    };
+    o.ex = o.acao === "criar" ? null : impFindRef(alvo, o.refId);
+    if (o.acao === "corrigir") {
+      if (!o.ex) { o.acao = "criar"; o.nota = "A IA indicou um registo que não existe — confirma antes de criar."; o.conf = "baixa"; }
+      else if (o.ex.auto) { o.acao = "info"; o.nota = "Linha automática (plano de poupança ou Edenred) — não se corrige aqui."; }
+      else if (usados.has(o.refId)) { o.nota = "Outra proposta já corrige este registo."; o.conf = "baixa"; }
+      else if (!impDiff(alvo, o).length) o.acao = "ok";
+    }
+    if (o.acao === "corrigir" || o.acao === "ok") { if (o.refId) usados.add(o.refId); }
+    if ((o.acao === "criar" || o.acao === "corrigir") && (!ISO_RE.test(o.data) || !o.valor || !o.descricao)) { o.nota = (o.nota ? o.nota + " " : "") + "Dados incompletos — revê antes de aplicar."; o.conf = "baixa"; }
+    o.sel = (o.acao === "criar" || o.acao === "corrigir") && o.conf !== "baixa";
+    return o;
+  });
+}
+const impAplicaveis = () => IMP.props.filter(o => o.sel && (o.acao === "criar" || o.acao === "corrigir") && ISO_RE.test(o.data) && o.valor > 0 && o.descricao);
+
+/* ---- plano (aplica as propostas marcadas a uma CÓPIA dos dados) ----
+   Serve para a pré-visualização do saldo e, ao aplicar, para saber
+   exatamente o que inserir/atualizar no Supabase. */
+function impPlanConta() {
+  const arr = DATA.movimentos.map(m => Object.assign({}, m)); let tmp = -1;
+  impAplicaveis().forEach(o => {
+    const rec = { data: o.data, descricao: o.descricao, valor: r2(impSigned("conta", o)), tipo: o.tipo, pessoa: o.tipo === "contribuicao" ? o.pessoa : "Comum" };
+    const ex = o.acao === "corrigir" ? arr.find(x => x.id === o.ex.id) : null;
+    if (ex) Object.assign(ex, rec); else arr.push(Object.assign({ id: tmp-- }, rec));
+  });
+  return arr;
+}
+function impPlanPenas() {
+  const arr = DATA.penas.map(p => Object.assign({}, p, { itens: [...(p.itens || [])] })); let tmp = -1;
+  impAplicaveis().sort((a, b) => a.data < b.data ? -1 : a.data > b.data ? 1 : 0).forEach(o => {
+    const ex = o.acao === "corrigir" ? arr.find(x => x.id === o.ex.id) : null;
+    const total = r2(o.valor); let rec;
+    if (o.tipo === "carregamento") rec = { data: o.data, valor: total, obs: o.descricao, ferias: 0, feriasManual: false, base: undefined, itens: [] };
+    else {
+      let itens = o.itens, base;
+      // Sem itens na proposta e o total não mudou → mantém a discriminação que já existia.
+      if (!itens.length && ex && ex.itens && ex.itens.length && Math.abs(Math.abs(ex.valor) - total) < 0.005) itens = impItens(ex.itens);
+      if (itens.length) base = r2(total - itens.reduce((s, i) => s + i.v, 0));
+      // Mesma regra do formulário (savePena): o Edenred nunca fica negativo.
+      const avail = Math.max(0, penaBalBefore(o.data, ex ? ex.id : null, arr)), sug = penaSuggestFerias(total, avail);
+      let fer = o.ferias != null ? o.ferias : (ex && ex.feriasManual ? +ex.ferias || 0 : sug);
+      fer = Math.min(Math.max(0, fer), total);
+      const minF = r2(Math.max(0, total - avail)); if (fer < minF - 0.005) fer = minF;
+      rec = { data: o.data, valor: -total, obs: o.descricao, ferias: r2(fer), feriasManual: Math.abs(fer - sug) > 0.005, base, itens };
+    }
+    if (ex) Object.assign(ex, rec); else arr.push(Object.assign({ id: tmp-- }, rec));
+  });
+  penaNormalize(arr); // reequilibra as divisões seguintes, como ao guardar à mão
+  return arr;
+}
+function impMovChanged(a, b) { return a.data !== b.data || Math.abs(a.valor - b.valor) > 0.005 || a.descricao !== b.descricao || a.tipo !== b.tipo || (a.pessoa || "Comum") !== (b.pessoa || "Comum"); }
+function impPenaPatch(a, b) {
+  const p = {};
+  if (a.data !== b.data) p.data = b.data;
+  if (Math.abs(a.valor - b.valor) > 0.005) p.valor = b.valor;
+  if (a.obs !== b.obs) p.obs = b.obs;
+  if (Math.abs((+a.ferias || 0) - (+b.ferias || 0)) > 0.005) p.ferias = b.ferias;
+  if (!!a.feriasManual !== !!b.feriasManual) p.feriasManual = b.feriasManual;
+  if ((a.base ?? null) !== (b.base ?? null)) p.base = b.base;
+  if (JSON.stringify(a.itens || []) !== JSON.stringify(b.itens || [])) p.itens = b.itens;
+  return p;
+}
+function withMovs(arr, fn) { const o = DATA.movimentos; DATA.movimentos = arr; try { return fn(); } finally { DATA.movimentos = o; } }
+
+/* ---- revisão ---- */
+function impRecon() {
+  const el = document.getElementById("impRecon"), sd = IMP.res && IMP.res.saldo_documento;
+  if (!sd || !ISO_RE.test(sd.data || "") || isNaN(+sd.valor)) { el.style.display = "none"; return; }
+  let antes, depois, extra = "";
+  if (IMP.alvo === "conta") {
+    antes = balAt(buildLedger(), sd.data);
+    depois = withMovs(impPlanConta(), () => balAt(buildLedger(), sd.data));
+  } else {
+    const plan = impPlanPenas();
+    antes = penaBalAt(DATA.penas, sd.data); depois = penaBalAt(plan, sd.data);
+    const propIds = new Set(impAplicaveis().filter(o => o.ex).map(o => o.ex.id));
+    const reeq = plan.filter(p => p.id > 0 && !propIds.has(p.id) && Object.keys(impPenaPatch(DATA.penas.find(x => x.id === p.id), p)).length).length;
+    if (reeq) extra = '<div class="hint">Inclui o reequilíbrio automático da divisão de ' + reeq + " movimento" + (reeq > 1 ? "s" : "") + " com a conta de férias.</div>";
+  }
+  const dif = r2(+sd.valor - depois), ok = Math.abs(dif) < 0.01;
+  el.style.display = "block";
+  el.className = "callout " + (ok ? "ok" : "warn");
+  el.innerHTML = "<b>Saldo no documento (" + fmtDate(sd.data) + "): " + fmt(+sd.valor) + "</b><br>"
+    + "Na app: " + fmt(antes) + (Math.abs(depois - antes) > 0.005 ? " → <b>" + fmt(depois) + "</b> com as alterações marcadas" : "")
+    + "<br>" + (ok ? "✓ Bate certo." : "⚠︎ Diferença de " + fmt(dif) + " — falta algum movimento ou há valores a acertar.") + extra;
+}
+function impSubline(alvo, o) {
+  if (alvo === "conta") return TIPO_LBL[o.tipo] + (o.tipo === "contribuicao" ? " · " + o.pessoa : "");
+  let s = TIPO_LBL[o.tipo];
+  if (o.tipo === "pagamento" && o.itens.length) s += " · " + fmt(r2(o.valor - o.itens.reduce((t, i) => t + i.v, 0))) + o.itens.map(i => (i.v < 0 ? " − " : " + ") + i.d + " " + fmt(Math.abs(i.v))).join("");
+  if (o.tipo === "pagamento" && o.ferias != null && o.ferias > 0.005) s += " · " + fmt(o.ferias) + " pela conta de férias";
+  return s;
+}
+function impCard(alvo, o) {
+  const v = impSigned(alvo, o), act = o.acao === "criar" || o.acao === "corrigir";
+  const badge = o.acao === "criar" ? '<span class="badge new">Novo</span>' : o.acao === "corrigir" ? '<span class="badge fix">Corrigir</span>' : '<span class="badge info">Info</span>';
+  const conf = o.conf === "baixa" ? ' <span class="badge low">incerto</span>' : o.conf === "media" ? ' <span class="badge mid">provável</span>' : "";
+  const diff = o.acao === "corrigir" ? impDiff(alvo, o) : [];
+  let h = '<div class="impcard' + (act && !o.sel ? " off" : "") + '">'
+    + (act ? '<label class="imphead"><input type="checkbox" data-sel="' + o.k + '"' + (o.sel ? " checked" : "") + ">" : '<div class="imphead">')
+    + badge + '<span class="d">' + impFmtD(o.data) + "</span>"
+    + '<span class="v ' + (v >= 0 ? "pos" : "neg") + '">' + fmt(v) + "</span>" + (act ? "</label>" : "</div>")
+    + '<div class="impname">' + esc(o.descricao || "—") + "</div>"
+    + '<div class="impsub">' + esc(impSubline(alvo, o)) + conf + "</div>";
+  if (diff.length) h += '<div class="impdiff">' + diff.map(d => "<div><span>" + d[0] + ":</span> <s>" + esc(d[1]) + "</s> → <b>" + esc(d[2]) + "</b></div>").join("") + "</div>";
+  if (o.motivo || o.origem) h += '<div class="impwhy">' + esc(o.motivo) + (o.origem ? ' <i>«' + esc(o.origem) + "»</i>" : "") + "</div>";
+  if (o.nota) h += '<div class="impnote">' + esc(o.nota) + "</div>";
+  if (act) {
+    h += '<button type="button" class="linkbtn" data-ed="' + o.k + '">' + (o.open ? "Fechar edição" : "✎ Editar") + "</button>";
+    if (o.open) {
+      const tipos = alvo === "conta" ? ["contribuicao", "receita", "despesa"] : ["carregamento", "pagamento"];
+      h += '<div class="impedit">'
+        + '<input type="date" data-f="data" data-k="' + o.k + '" value="' + esc(o.data) + '">'
+        + '<input type="number" step="0.01" min="0" inputmode="decimal" data-f="valor" data-k="' + o.k + '" value="' + o.valor + '">'
+        + '<input type="text" class="full" data-f="descricao" data-k="' + o.k + '" value="' + esc(o.descricao) + '">'
+        + '<select data-f="tipo" data-k="' + o.k + '"' + (alvo === "penas" ? ' class="full"' : "") + ">" + tipos.map(t => '<option value="' + t + '"' + (t === o.tipo ? " selected" : "") + ">" + TIPO_LBL[t] + "</option>").join("") + "</select>"
+        + (alvo === "conta" ? '<select data-f="pessoa" data-k="' + o.k + '">' + ["Diogo", "Margarida", "Comum"].map(p => '<option' + (p === o.pessoa ? " selected" : "") + ">" + p + "</option>").join("") + "</select>" : "")
+        + "</div>";
+    }
+  }
+  return h + "</div>";
+}
+function renderImpReview() {
+  const imp = IMP, res = imp.res, alvo = imp.alvo;
+  const avisos = (res.avisos || []).filter(Boolean);
+  document.getElementById("impResumo").innerHTML = '<p class="impres">' + esc(res.resumo || "") + "</p>"
+    + (avisos.length ? '<div class="callout warn" style="margin-top:10px"><b>Avisos</b><ul>' + avisos.map(a => "<li>" + esc(a) + "</li>").join("") + "</ul></div>" : "");
+  const acts = imp.props.filter(o => o.acao === "criar" || o.acao === "corrigir"), infos = imp.props.filter(o => o.acao === "info"), oks = imp.props.filter(o => o.acao === "ok");
+  let h = "";
+  if (acts.length) h += '<div class="impgroup">Propostas (' + acts.length + ")</div>" + acts.map(o => impCard(alvo, o)).join("");
+  else h += '<div class="empty" style="padding:24px 10px"><div class="ic">✓</div>Nada a criar ou corrigir.</div>';
+  if (infos.length) h += '<div class="impgroup">Para veres (' + infos.length + ")</div>" + infos.map(o => impCard(alvo, o)).join("");
+  if (oks.length) h += '<details class="impoks"><summary>Já registados (' + oks.length + ")</summary>"
+    + oks.map(o => { const v = impSigned(alvo, o); return '<div class="impok"><span class="d">' + impFmtD(o.data) + "</span> " + esc(o.ex ? (alvo === "penas" ? o.ex.obs : o.ex.descricao) : o.descricao) + ' <span class="v">' + fmt(v) + "</span>" + (o.motivo ? '<div class="hint">' + esc(o.motivo) + "</div>" : "") + "</div>"; }).join("") + "</details>";
+  if (res.modelo) h += '<p class="hint" style="margin-top:12px">Analisado por ' + esc(res.modelo) + ". Revê antes de aplicar — nada foi gravado.</p>";
+  const list = document.getElementById("impList"); list.innerHTML = h;
+  list.querySelectorAll("[data-sel]").forEach(c => c.onchange = () => { imp.props[+c.dataset.sel].sel = c.checked; c.closest(".impcard").classList.toggle("off", !c.checked); impRecon(); impUpdApply(); });
+  list.querySelectorAll("[data-ed]").forEach(b => b.onclick = () => { const o = imp.props[+b.dataset.ed]; o.open = !o.open; renderImpReview(); });
+  list.querySelectorAll("[data-f]").forEach(el => el.onchange = () => {
+    const o = imp.props[+el.dataset.k], f = el.dataset.f;
+    o[f] = f === "valor" ? r2(Math.abs(parseFloat(el.value) || 0)) : el.value.trim();
+    renderImpReview();
+  });
+  impRecon(); impUpdApply();
+}
+function impUpdApply() {
+  const n = IMP.failed ? 0 : impAplicaveis().length, b = document.getElementById("btnImpAplicar");
+  b.disabled = !n; b.textContent = IMP.failed ? "Volta a analisar" : n ? "Aplicar " + n + (n === 1 ? " alteração" : " alterações") : "Nada para aplicar";
+}
+async function impAplicar() {
+  const imp = IMP, sel = impAplicaveis(); if (!sel.length) return;
+  const btn = document.getElementById("btnImpAplicar"); btn.disabled = true;
+  setState("busy", "A gravar…");
+  let novos = 0, corr = 0, reeq = 0;
+  try {
+    if (imp.alvo === "conta") {
+      for (const m of impPlanConta()) {
+        const rec = { data: m.data, descricao: m.descricao, valor: m.valor, tipo: m.tipo, pessoa: m.pessoa };
+        if (m.id < 0) { DATA.movimentos.push(await API.insertMovimento(rec)); novos++; continue; }
+        const cur = DATA.movimentos.find(x => x.id === m.id);
+        if (impMovChanged(cur, m)) { Object.assign(cur, await API.updateMovimento(m.id, rec)); corr++; }
+      }
+    } else {
+      const propIds = new Set(sel.filter(o => o.ex).map(o => o.ex.id));
+      for (const p of impPlanPenas()) {
+        if (p.id < 0) { DATA.penas.push(await API.insertPena(p)); novos++; continue; }
+        const cur = DATA.penas.find(x => x.id === p.id), patch = impPenaPatch(cur, p);
+        if (!Object.keys(patch).length) continue;
+        Object.assign(cur, await API.updatePena(p.id, patch));
+        if (propIds.has(p.id)) corr++; else reeq++;
+      }
+    }
+    imp.done = true;
+    setState("ok", "Sincronizado"); close(); renderAll();
+    toast("Importação aplicada: " + novos + " novo" + (novos === 1 ? "" : "s") + ", " + corr + " corrigido" + (corr === 1 ? "" : "s") + (reeq ? " · " + reeq + (reeq === 1 ? " divisão reequilibrada" : " divisões reequilibradas") : ""));
+  } catch (e) {
+    // Parte pode já ter ficado gravada: recarrega tudo e obriga a nova análise
+    // (voltar a aplicar as mesmas propostas duplicaria os movimentos já criados).
+    imp.failed = true;
+    setState("err", "Erro ao gravar"); toast("Erro: " + e.message);
+    try { await loadData(); renderAll(); } catch (_) { /* fica com o estado local */ }
+    document.getElementById("impErr").textContent = "Erro ao gravar: " + e.message + ". O que foi gravado antes do erro ficou na app — volta atrás e analisa outra vez para ver o que falta.";
+  } finally { impUpdApply(); }
+}
+
 /* ---------- helpers ---------- */
 function show(id) { document.getElementById(id).classList.add("show"); }
 function close() { document.querySelectorAll(".overlay").forEach(o => o.classList.remove("show")); }
@@ -635,7 +986,8 @@ function bindEvents() {
 
   document.getElementById("fab").onclick = () => { const at = document.querySelector("#tabs button.active"); if (at && at.dataset.tab === "penas") openPena(null); else openMov(null); };
   document.querySelectorAll("[data-close]").forEach(b => b.onclick = close);
-  document.querySelectorAll(".overlay").forEach(o => o.onclick = e => { if (e.target === o) close(); });
+  // A importação não fecha ao tocar fora (perdia-se a revisão das propostas por engano).
+  document.querySelectorAll(".overlay").forEach(o => o.onclick = e => { if (e.target === o && o.id !== "ovImport") close(); });
   document.querySelectorAll("#segTipo button").forEach(b => b.onclick = () => { mTipo = b.dataset.t; document.querySelectorAll("#segTipo button").forEach(x => x.classList.toggle("on", x === b)); });
   document.getElementById("btnSaveMov").onclick = saveMov; document.getElementById("btnDelMov").onclick = delMov;
   ["mSearch", "mTipo"].forEach(id => document.getElementById(id).oninput = renderMov);
@@ -665,6 +1017,13 @@ function bindEvents() {
   document.getElementById("btnSavePena").onclick = savePena; document.getElementById("btnDelPena").onclick = delPena;
   ["pValor", "pFerias", "pData"].forEach(id => document.getElementById(id).addEventListener("input", updPenaSplit));
   document.getElementById("btnAddItem").onclick = () => { penaItemRow("", ""); updPenaSplit(); };
+
+  document.getElementById("btnImpConta").onclick = () => openImport("conta");
+  document.getElementById("btnImpPenas").onclick = () => openImport("penas");
+  document.getElementById("impFiles").onchange = e => { const fs = [...e.target.files]; e.target.value = ""; impAddFiles(fs); };
+  document.getElementById("btnImpAnalisar").onclick = impAnalisar;
+  document.getElementById("btnImpVoltar").onclick = () => impStep(1);
+  document.getElementById("btnImpAplicar").onclick = impAplicar;
 
   document.getElementById("tgPlano").onclick = async () => {
     setState("busy", "A guardar…");
