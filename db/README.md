@@ -73,20 +73,35 @@ só os recebe de volta depois do INSERT.
 ## Importação com IA (Edge Function `planoferias-importar`)
 
 Os botões **✨ Importar** (separadores *Movimentos* e *Edenred Penas*) enviam capturas de ecrã,
-PDFs ou CSVs para a Edge Function `supabase/functions/planoferias-importar/`, que pede ao
-**Gemini** (Google) propostas de movimentos a **criar** ou **corrigir**. A função **não grava
-nada**: a app mostra as propostas para revisão (com a comparação do saldo do documento com o da
+PDFs ou CSVs para a Edge Function `supabase/functions/planoferias-importar/`, que pede a uma IA
+propostas de movimentos a **criar** ou **corrigir**. A função **não grava nada** nas tabelas da
+app: a app mostra as propostas para revisão (com a comparação do saldo do documento com o da
 app) e só grava, pelo `js/api.js` normal, as que o utilizador deixar marcadas.
 
-- Não precisa de alterações ao schema (usa as tabelas `movimentos` e `penas` de sempre).
+- Não precisa de alterações ao schema `planoferias` (usa as tabelas `movimentos` e `penas`).
 - Só os membros do PlanoFerias a podem usar: a função chama `planoferias.is_member()` com o JWT
   do próprio utilizador (o projeto é partilhado com outras apps, por isso um JWT válido não chega).
-- Usa o segredo **`GEMINI_API_KEY`** que já existe no projeto (partilhado com as outras apps) —
-  não é preciso configurar nada de novo.
-- Modelo: mesma estratégia das funções irmãs (`sugerir-vinho`, ...): `GEMINI_MODEL` se estiver
-  definido → `gemini-flash-latest` → outros *flash* descobertos na API → `GEMINI_CHEAP_MODEL` ou
-  `gemini-flash-lite-latest` em último caso. Só ponteiros `-latest`/descoberta, nunca nomes de
-  versão fixos (a Google reforma-os). Raciocínio com teto positivo (`THINKING_BUDGET`).
+- **Dois motores, à escolha em cada importação** (seletor "IA a usar" no ecrã de importação):
+  - **Gemini** (por omissão) — segredo `GEMINI_API_KEY`. Mesma estratégia das funções irmãs
+    (`sugerir-vinho`, ...): `GEMINI_MODEL` se estiver definido → `gemini-flash-latest` → outros
+    *flash* descobertos na API → `GEMINI_CHEAP_MODEL` ou `gemini-flash-lite-latest` em último caso.
+    Só ponteiros `-latest`/descoberta, nunca nomes de versão fixos. Raciocínio com teto positivo.
+  - **Claude Haiku 5.5** (`claude-haiku-5-5`) — segredo `ANTHROPIC_API_KEY`, com structured
+    outputs (o JSON vem garantido pelo schema).
+  Os dois segredos já existem no projeto (partilhados com as outras apps).
+
+### Registo central de acessos à IA (`ia_uso`)
+
+Cada análise (ok ou erro) grava uma linha em **`ia_uso.registos`** — o registo central partilhado
+pelas apps do projeto (painel AI-API-Control): `app = 'planoferias'`,
+`funcao = 'planoferias-importar'`, `funcionalidade = 'conta' | 'penas'`, o `modelo` que respondeu
+(é por ele que o painel sabe se a linha é da conta Google ou Anthropic), tokens de entrada /
+saída / raciocínio, duração, `quem` (email) e o custo estimado pelas tabelas `ia_uso.precos` ×
+`ia_uso.contas`. O `detalhe` leva só contagens (ficheiros, propostas, tentativas) — nunca o
+conteúdo dos documentos. Gravar no registo nunca deita a análise abaixo.
+
+A função e as funcionalidades estão declaradas no catálogo do `ia_uso` por **`db/ia_uso.sql`**
+(idempotente; o schema `ia_uso` é do AI-API-Control, não desta app).
 
 ### Publicar a função
 

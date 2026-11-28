@@ -746,8 +746,15 @@ td.datecell{white-space:nowrap;font-variant-numeric:tabular-nums;width:1%;font-w
       <label>Notas para a IA (opcional)</label>
       <textarea id="impNotas" placeholder="ex.: a mensalidade de novembro teve um extra de atividades"></textarea>
     </div>
+    <div class="field">
+      <label>IA a usar</label>
+      <div class="seg" id="segMotor">
+        <button type="button" data-motor="gemini" class="on">Gemini</button>
+        <button type="button" data-motor="claude">Claude Haiku</button>
+      </div>
+    </div>
     <button class="btn primary full" id="btnImpAnalisar" disabled>✨ Analisar</button>
-    <p class="hint" style="margin-top:10px">Os documentos são enviados ao Gemini (Google) só para esta análise. Nada é gravado sem confirmares.</p>
+    <p class="hint" id="impPriv" style="margin-top:10px">Os documentos são enviados ao Gemini (Google) só para esta análise. Nada é gravado sem confirmares.</p>
   </div>
   <div id="impStep2" style="display:none">
     <div id="impResumo"></div>
