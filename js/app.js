@@ -609,11 +609,11 @@ async function saveDef() {
 }
 
 /* ---------- IMPORTAÇÃO COM IA ----------
-   Fluxo: escolher documentos → a Edge Function (Claude) devolve propostas
+   Fluxo: escolher documentos → a Edge Function (Gemini) devolve propostas
    (criar / corrigir / ok) → revisão aqui, com pré-visualização do saldo →
    só as propostas marcadas são gravadas. Cada alvo (conta de férias /
    Edenred Penas) tem o seu botão e o seu prompt, para não se misturarem. */
-const IMP_MAX_FILES = 10, IMP_MAX_BYTES = 15 * 1024 * 1024, IMP_IMG_MAX = 2576;
+const IMP_MAX_FILES = 10, IMP_MAX_BYTES = 12 * 1024 * 1024, IMP_IMG_MAX = 2576;
 const IMP_ALVO = { conta: "Conta de férias", penas: "Edenred Penas" };
 const IMP_HINT = {
   conta: "Capturas da app do banco com os movimentos da conta de férias, extrato em PDF ou CSV. A IA compara com o que está registado e propõe correções e movimentos novos.",
@@ -645,7 +645,7 @@ function impStep(n) {
 function readAsDataURL(f) { return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error || new Error("não foi possível ler")); r.readAsDataURL(f); }); }
 function readAsText(f) { return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error || new Error("não foi possível ler")); r.readAsText(f); }); }
 /* Reconverte qualquer imagem (inclui HEIC no Safari) para JPEG, no máximo
-   IMP_IMG_MAX px no lado maior (resolução máxima que o modelo aproveita). */
+   IMP_IMG_MAX px no lado maior (um print do iPhone cabe inteiro, sem perder nitidez). */
 function imgToJpeg(file) {
   return new Promise((res, rej) => {
     const url = URL.createObjectURL(file), img = new Image();
