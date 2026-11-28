@@ -718,6 +718,16 @@ td.datecell{white-space:nowrap;font-variant-numeric:tabular-nums;width:1%;font-w
     <button type="button" class="btn sm" id="btnAddItem">＋ Item (seguro, desconto…)</button>
     <p class="hint" id="pItensHint"></p>
   </div>
+  <div class="field" id="pOutraWrap">
+    <label>Pago de outra forma</label>
+    <div class="pitem-row" id="pOutraRow" style="display:none">
+      <input type="text" id="pOutraDesc" placeholder="Como? ex.: Cartão de crédito">
+      <input type="number" step="0.01" min="0" id="pOutra" placeholder="€">
+      <button type="button" class="pi-x" id="pOutraX" title="Remover">×</button>
+    </div>
+    <button type="button" class="btn sm" id="btnAddOutra">＋ Pagar parte de outra forma</button>
+    <p class="hint" id="pOutraHint">Uma parte que não sai do Edenred nem da conta de férias.</p>
+  </div>
   <div class="field" id="pFeriasWrap">
     <label>Pago pela conta de férias (€)</label>
     <input type="number" step="0.01" id="pFerias" placeholder="0">

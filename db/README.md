@@ -32,6 +32,12 @@ Corre no SQL Editor do Supabase, **por esta ordem**:
 `policies.sql` depende de `functions.sql` (usa `planoferias.is_member()`). Correr fora de ordem
 rebenta com *"function ... does not exist"*.
 
+### Migrações (BD que já existia)
+
+- **`migracao_outra_via.sql`** — colunas `penas.outra_via` / `outra_via_desc` ("pago de outra
+  forma": parte de um pagamento do Edenred que não sai do cartão nem da conta de férias).
+  Idempotente. Já aplicada no projeto; numa BD limpa não é precisa (o `schema.sql` já as tem).
+
 ## Passos completos (uma vez)
 
 1. Corre os 4 ficheiros SQL pela ordem acima.

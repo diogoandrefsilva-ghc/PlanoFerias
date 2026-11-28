@@ -86,8 +86,14 @@ CREATE TABLE planoferias.penas (
   ferias_manual  boolean NOT NULL DEFAULT false,
   base           numeric,
   itens          jsonb NOT NULL DEFAULT '[]'::jsonb,
+  -- Parte de um pagamento paga "de outra forma" (nem pelo Edenred nem pela
+  -- conta de férias — ex.: cartão de crédito). Alocação manual: a divisão
+  -- automática Edenred/conta de férias só se aplica ao resto do total.
+  outra_via      numeric NOT NULL DEFAULT 0,
+  outra_via_desc text,
   created_at     timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT penas_pkey PRIMARY KEY (id)
+  CONSTRAINT penas_pkey PRIMARY KEY (id),
+  CONSTRAINT penas_outra_via_check CHECK (outra_via >= 0)
 );
 CREATE INDEX idx_penas_data ON planoferias.penas (data);
 

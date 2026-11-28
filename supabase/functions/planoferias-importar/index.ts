@@ -109,7 +109,7 @@ const PropostaConta = z.object({
 const PropostaPenas = z.object({
   ...camposComuns,
   tipo: z.enum(["carregamento", "pagamento"]),
-  valor: z.number().describe("Euros, sempre positivo. Num pagamento: o TOTAL pago (parte Edenred + parte da conta de férias)"),
+  valor: z.number().describe("Euros, sempre positivo. Num pagamento: o TOTAL pago (parte Edenred + parte da conta de férias + parte paga de outra forma)"),
   base: z.number().nullable().describe("Mensalidade base quando há itens discriminados; senão null"),
   itens: z.array(z.object({ d: z.string(), v: z.number() })).describe("Extras (+) e descontos (−) do pagamento; [] se não houver"),
   ferias: z.number().nullable().describe("Parte paga pela conta de férias, só se for conhecida; senão null"),
@@ -171,8 +171,8 @@ Campos de cada proposta:
 - "tipo": "carregamento" (entrada no cartão, ex.: "Carregamento") ou "pagamento" (saída: mensalidades, seguros, material...).
 - ATENÇÃO: a app Edenred mostra os pagamentos com "+" e a verde, tal como os carregamentos. Decide o sentido pela descrição e pelo saldo após cada movimento (o saldo desce num pagamento e sobe num carregamento) — nunca pelo sinal ou pela cor.
 
-Como a app regista um pagamento: "valor_total" é o total pago; parte sai do cartão ("parte_edenred") e o resto da conta de férias ("parte_conta_ferias"), porque o cartão nunca fica negativo.
-- Numa lista de movimentos do Edenred, o valor de um pagamento é só a parte paga pelo cartão: compara-o com "parte_edenred" do registo. Se o registo tem parte_conta_ferias = 0, o "valor" proposto é o valor do cartão. Se tinha parte_conta_ferias > 0, mantém essa parte em "ferias" e soma-a ao valor do cartão, a não ser que o documento ou as notas digam outra coisa.
+Como a app regista um pagamento: "valor_total" é o total pago; parte sai do cartão ("parte_edenred") e o resto da conta de férias ("parte_conta_ferias"), porque o cartão nunca fica negativo. Às vezes o utilizador indicou à mão que uma parte foi paga de outra forma ("parte_outra_via", com o meio em "outra_via", ex.: cartão de crédito) — essa parte não sai do cartão nem da conta de férias, e a app mantém-na sozinha ao corrigir.
+- Numa lista de movimentos do Edenred, o valor de um pagamento é só a parte paga pelo cartão: compara-o com "parte_edenred" do registo. Se o registo tem parte_conta_ferias = 0 e parte_outra_via = 0, o "valor" proposto é o valor do cartão. Senão, o "valor" proposto é o valor do cartão + parte_conta_ferias + parte_outra_via (mantém a parte da conta de férias em "ferias"), a não ser que o documento ou as notas digam outra coisa.
 - Numa fatura ou recibo do colégio, o valor é o total. Se discriminar extras (seguro, atividades...) ou descontos, usa "base" = mensalidade base e "itens" = [{"d": descrição, "v": +extra ou −desconto}], de forma a que base + soma(itens) = valor.
 - "ferias": null (a app calcula a divisão sozinha), exceto no caso acima ou se o documento/notas disserem quanto pagou a conta de férias.
 - "base" null e "itens" [] quando não há discriminação. Ao corrigir sem mudar o total, copia "base" e "itens" do registo.

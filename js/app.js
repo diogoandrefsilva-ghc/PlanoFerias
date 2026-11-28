@@ -325,14 +325,19 @@ function renderQuick() {
 function aplicarRef() { const btn = document.getElementById("btnAplicarRef"); if (!btn._v) return; openReforcoMov(btn._v.total); }
 
 /* ---------- EDENRED PENAS ---------- */
+/* Parte de um pagamento paga "de outra forma" (alocação manual: não sai do
+   Edenred nem da conta de férias — ex.: cartão de crédito). Nunca passa do
+   total; a divisão automática Edenred/conta de férias aplica-se ao resto. */
+function penaOutra(m) { return m.valor < 0 ? r2(Math.max(0, Math.min(Math.abs(m.valor), +m.outraVia || 0))) : 0; }
 function penaCompute(arr) {
   const ms = [...(arr || DATA.penas)].sort((a, b) => a.data < b.data ? -1 : a.data > b.data ? 1 : 0);
   let bal = 0; const ledger = [], tops = [];
   for (const m of ms) {
-    const fer = m.valor < 0 ? Math.max(0, Math.min(Math.abs(m.valor), +m.ferias || 0)) : 0;
-    const edenred = r2(m.valor + fer);
+    const outra = penaOutra(m);
+    const fer = m.valor < 0 ? Math.max(0, Math.min(Math.abs(m.valor) - outra, +m.ferias || 0)) : 0;
+    const edenred = r2(m.valor + fer + outra);
     bal = r2(bal + edenred);
-    ledger.push(Object.assign({}, m, { ferias: fer, edenred, saldo: bal }));
+    ledger.push(Object.assign({}, m, { ferias: fer, outraVia: outra, edenred, saldo: bal }));
     if (fer > 0.005) tops.push({ id: m.id, data: m.data, valor: fer, obs: m.obs });
   }
   return { ledger, tops };
@@ -341,7 +346,7 @@ function penaLedger() { return penaCompute().ledger; }
 function penaBalBefore(dateISO, excludeId, arr) {
   let bal = 0;
   [...(arr || DATA.penas)].filter(m => m.id !== excludeId).sort((a, b) => a.data < b.data ? -1 : a.data > b.data ? 1 : 0)
-    .forEach(m => { if (m.data <= dateISO) { const fer = m.valor < 0 ? Math.max(0, +m.ferias || 0) : 0; bal = r2(bal + m.valor + fer); } });
+    .forEach(m => { if (m.data <= dateISO) { const fer = m.valor < 0 ? Math.max(0, +m.ferias || 0) : 0; bal = r2(bal + m.valor + fer + penaOutra(m)); } });
   return bal;
 }
 function renderPenas() {
@@ -364,7 +369,10 @@ function renderPenas() {
       const base = typeof m.base === "number" ? m.base : r2(Math.abs(m.valor) - its.reduce((s, i) => s + i.v, 0));
       brk = '<div class="psub">' + fmt(base) + its.map(i => (i.v < 0 ? " − " : " + ") + esc(i.d) + " " + fmt(Math.abs(i.v))).join("") + "</div>";
     }
-    const split = m.ferias > 0.005 ? '<div class="psub">Total ' + fmt(Math.abs(m.valor)) + " · " + fmt(m.ferias) + " pela conta de férias</div>" : "";
+    const parts = [];
+    if (m.ferias > 0.005) parts.push(fmt(m.ferias) + " pela conta de férias");
+    if (m.outraVia > 0.005) parts.push(fmt(m.outraVia) + " de outra forma" + (m.outraViaDesc ? " (" + esc(m.outraViaDesc) + ")" : ""));
+    const split = parts.length ? '<div class="psub">Total ' + fmt(Math.abs(m.valor)) + " · " + parts.join(" · ") + "</div>" : "";
     html += '<tr class="' + (fut ? "future " : "") + (m.saldo < -0.005 ? "minrow " : "") + '" data-pe="' + m.id + '">'
       + '<td class="datecell">' + fmtDayMonth(m.data) + "</td>"
       + '<td class="desccell"><b>' + esc(m.obs) + "</b><div class=\"tcell\">" + chip + "</div>" + brk + split + "</td>"
@@ -389,13 +397,13 @@ function penaNormalize(arr) {
   let bal = 0; const changedIds = [];
   for (const m of ms) {
     if (m.valor < 0) {
-      const total = Math.abs(m.valor), avail = Math.max(0, bal);
+      const outra = penaOutra(m), total = r2(Math.abs(m.valor) - outra), avail = Math.max(0, bal);
       let fer = m.feriasManual ? Math.max(0, +m.ferias || 0) : penaSuggestFerias(total, avail);
       const minF = r2(Math.max(0, total - avail));
       if (fer < minF - 0.005) fer = minF;
       fer = r2(Math.min(fer, total));
       if (Math.abs(fer - (+m.ferias || 0)) > 0.005) { m.ferias = fer; changedIds.push(m.id); }
-      bal = r2(bal + m.valor + fer);
+      bal = r2(bal + m.valor + fer + outra);
     } else bal = r2(bal + m.valor);
   }
   return changedIds;
@@ -408,6 +416,7 @@ function updPenaSplit() {
   const ferEl = document.getElementById("pFerias"), wrap = document.getElementById("pFeriasWrap"), hint = document.getElementById("pSplitHint");
   const itWrap = document.getElementById("pItensWrap"), itHint = document.getElementById("pItensHint");
   itWrap.style.display = isCred ? "none" : "block";
+  document.getElementById("pOutraWrap").style.display = isCred ? "none" : "block";
   if (isCred || isNaN(valRaw)) {
     ferEl.value = ""; ferEl.disabled = true; wrap.style.opacity = ".5"; penaLastSug = null; if (itHint) itHint.textContent = "";
     hint.textContent = isCred ? "Carregamento — entra totalmente no Edenred, sem divisão." : "Indica o valor do pagamento. A divisão com a conta de férias aparece aqui.";
@@ -416,15 +425,19 @@ function updPenaSplit() {
   ferEl.disabled = false; wrap.style.opacity = "1";
   const itens = penaItemsRead(), base = Math.abs(valRaw), total = Math.max(0, penaTotalFromForm(base));
   if (itHint) itHint.textContent = itens.length ? "Total do pagamento: " + fmt(total) + " (" + fmt(base) + (itens.reduce((s, i) => s + i.v, 0) >= 0 ? " + " : " − ") + fmt(Math.abs(r2(total - base))) + " de itens)" : "";
+  // A parte paga de outra forma sai primeiro; a sugestão Edenred/férias é sobre o resto.
+  const outraIn = penaOutraRead(), outra = Math.min(outraIn, total), efetivo = r2(total - outra);
   const avail = Math.max(0, penaBalBefore(data, editPenaId));
-  const sug = penaSuggestFerias(total, avail), minF = r2(Math.max(0, total - avail));
+  const sug = penaSuggestFerias(efetivo, avail), minF = r2(Math.max(0, efetivo - avail));
   const cur = parseFloat(ferEl.value);
   if (ferEl.value === "" || (penaLastSug !== null && Math.abs((isNaN(cur) ? 0 : cur) - penaLastSug) < 0.005)) ferEl.value = sug > 0.005 ? r2(sug) : "";
   penaLastSug = sug;
-  let fer = parseFloat(ferEl.value); if (isNaN(fer) || fer < 0) fer = 0; if (fer > total) fer = total;
-  const edenred = r2(total - fer);
-  let msg = "Edenred paga " + fmt(edenred) + " · conta de férias paga " + fmt(fer) + ". Disponível no Edenred: " + fmt(avail) + ".";
-  const warn = fer < minF - 0.005 ? ' <b style="color:var(--neg)">O Edenred não pode ficar negativo — a conta de férias tem de cobrir ≥ ' + fmt(minF) + ".</b>" : "";
+  let fer = parseFloat(ferEl.value); if (isNaN(fer) || fer < 0) fer = 0; if (fer > efetivo) fer = efetivo;
+  const edenred = r2(efetivo - fer);
+  let msg = "Edenred paga " + fmt(edenred) + " · conta de férias paga " + fmt(fer) + (outra > 0.005 ? " · de outra forma " + fmt(outra) : "") + ". Disponível no Edenred: " + fmt(avail) + ".";
+  let warn = fer < minF - 0.005 ? ' <b style="color:var(--neg)">O Edenred não pode ficar negativo — a conta de férias tem de cobrir ≥ ' + fmt(minF) + ".</b>" : "";
+  if (outraIn > total + 0.005) warn += ' <b style="color:var(--neg)">A parte paga de outra forma não pode passar do total (' + fmt(total) + ").</b>";
+  if (warn && Math.abs(fer - sug) <= 0.005) { hint.innerHTML = msg + warn; return; }
   if (Math.abs(fer - sug) > 0.005) {
     hint.innerHTML = msg + warn + ' <button type="button" class="btn sm" id="pFerSug" style="margin-top:8px">↺ Usar sugestão (férias ' + fmt(sug) + ")</button>";
     document.getElementById("pFerSug").onclick = () => { document.getElementById("pFerias").value = sug > 0.005 ? r2(sug) : ""; penaLastSug = sug; updPenaSplit(); };
@@ -446,6 +459,14 @@ function penaItemsRead() {
   return [...document.querySelectorAll("#pItens .pitem-row")].map(r => ({ d: r.querySelector(".pi-d").value.trim(), v: parseFloat(r.querySelector(".pi-v").value) }))
     .filter(i => i.d && !isNaN(i.v) && Math.abs(i.v) > 0.005).map(i => ({ d: i.d, v: r2(i.v) }));
 }
+function penaOutraRead() {
+  if (document.getElementById("pOutraRow").style.display === "none") return 0;
+  const v = parseFloat(document.getElementById("pOutra").value); return isNaN(v) || v < 0 ? 0 : r2(v);
+}
+function setPenaOutraUI(open) {
+  document.getElementById("pOutraRow").style.display = open ? "" : "none";
+  document.getElementById("btnAddOutra").style.display = open ? "none" : "";
+}
 function penaTotalFromForm(base) { return r2(base + penaItemsRead().reduce((s, i) => s + i.v, 0)); }
 function openPena(id) {
   editPenaId = id || null; document.getElementById("penaModalTitle").textContent = id ? "Editar — Edenred Penas" : "Movimento — Edenred Penas";
@@ -455,8 +476,10 @@ function openPena(id) {
     const its = Array.isArray(m.itens) ? m.itens : [];
     const base = its.length ? (typeof m.base === "number" ? m.base : r2(Math.abs(m.valor) - its.reduce((s, i) => s + i.v, 0))) : Math.abs(m.valor);
     document.getElementById("pValor").value = base; its.forEach(i => penaItemRow(i.d, i.v));
-    document.getElementById("pObs").value = m.obs; document.getElementById("pFerias").value = (m.ferias > 0 ? m.ferias : ""); }
-  else { penaSign = -1; document.getElementById("pData").value = todayISO(); document.getElementById("pValor").value = ""; document.getElementById("pObs").value = ""; document.getElementById("pFerias").value = ""; }
+    document.getElementById("pObs").value = m.obs; document.getElementById("pFerias").value = (m.ferias > 0 ? m.ferias : "");
+    const ov = penaOutra(m); document.getElementById("pOutra").value = ov > 0.005 ? ov : ""; document.getElementById("pOutraDesc").value = ov > 0.005 ? (m.outraViaDesc || "") : ""; setPenaOutraUI(ov > 0.005); }
+  else { penaSign = -1; document.getElementById("pData").value = todayISO(); document.getElementById("pValor").value = ""; document.getElementById("pObs").value = ""; document.getElementById("pFerias").value = "";
+    document.getElementById("pOutra").value = ""; document.getElementById("pOutraDesc").value = ""; setPenaOutraUI(false); }
   setPenaSignUI(); penaLastSug = null; updPenaSplit(); show("ovPena");
 }
 async function savePena() {
@@ -465,15 +488,19 @@ async function savePena() {
   const base = Math.abs(mag), itens = penaSign < 0 ? penaItemsRead() : [];
   const totalAbs = penaSign < 0 ? penaTotalFromForm(base) : base;
   if (penaSign < 0 && totalAbs <= 0.005) { toast("O total do pagamento tem de ser positivo (os descontos excedem o valor)"); return; }
+  let outra = penaSign < 0 ? penaOutraRead() : 0; if (outra <= 0.005) outra = 0;
+  if (outra > totalAbs + 0.005) { toast("A parte paga de outra forma não pode passar do total do pagamento (" + fmt(totalAbs) + ")"); return; }
+  const outraDesc = outra ? document.getElementById("pOutraDesc").value.trim() : "";
   const v = penaSign > 0 ? base : -totalAbs;
   let fer = parseFloat(document.getElementById("pFerias").value); if (isNaN(fer) || fer < 0) fer = 0; let adj = false, manual = false;
   if (v < 0) {
-    const total = Math.abs(v); fer = Math.min(fer, total);
+    const total = r2(Math.abs(v) - outra); fer = Math.min(fer, total);
     const avail = Math.max(0, penaBalBefore(data, editPenaId)), minF = r2(Math.max(0, total - avail));
     manual = Math.abs(fer - penaSuggestFerias(total, avail)) > 0.005;
     if (fer < minF - 0.005) { fer = minF; adj = true; }
   } else fer = 0;
-  const rec = { data, valor: r2(v), obs: o, ferias: r2(fer), feriasManual: manual, base: itens.length ? r2(base) : null, itens: itens.length ? itens : [] };
+  const rec = { data, valor: r2(v), obs: o, ferias: r2(fer), feriasManual: manual, base: itens.length ? r2(base) : null, itens: itens.length ? itens : [],
+    outraVia: r2(Math.min(outra, totalAbs)), outraViaDesc: outraDesc || null };
   setState("busy", "A guardar…");
   try {
     if (editPenaId) { Object.assign(DATA.penas.find(x => x.id === editPenaId), await API.updatePena(editPenaId, rec)); }
@@ -713,6 +740,7 @@ function impExistentes(alvo) {
   if (alvo === "conta") return buildLedger().map(m => ({ id: String(m.id), data: m.data, descricao: m.descricao, valor: m.valor, tipo: m.tipo, pessoa: m.pessoa || "Comum", auto: !!m.auto, saldo: m.saldo }));
   return penaLedger().map(m => ({ id: String(m.id), data: m.data, descricao: m.obs, tipo: m.valor >= 0 ? "carregamento" : "pagamento",
     valor_total: r2(Math.abs(m.valor)), parte_conta_ferias: m.ferias, parte_edenred: r2(Math.abs(m.edenred)),
+    parte_outra_via: m.outraVia, outra_via: m.outraVia > 0.005 ? (m.outraViaDesc || "outra forma") : null,
     base: typeof m.base === "number" ? m.base : null, itens: m.itens || [], saldo_edenred: m.saldo }));
 }
 async function impAnalisar() {
@@ -815,18 +843,21 @@ function impPlanPenas() {
   impAplicaveis().sort((a, b) => a.data < b.data ? -1 : a.data > b.data ? 1 : 0).forEach(o => {
     const ex = o.acao === "corrigir" ? arr.find(x => x.id === o.ex.id) : null;
     const total = r2(o.valor); let rec;
-    if (o.tipo === "carregamento") rec = { data: o.data, valor: total, obs: o.descricao, ferias: 0, feriasManual: false, base: undefined, itens: [] };
+    if (o.tipo === "carregamento") rec = { data: o.data, valor: total, obs: o.descricao, ferias: 0, feriasManual: false, base: undefined, itens: [], outraVia: 0, outraViaDesc: null };
     else {
       let itens = o.itens, base;
       // Sem itens na proposta e o total não mudou → mantém a discriminação que já existia.
       if (!itens.length && ex && ex.itens && ex.itens.length && Math.abs(Math.abs(ex.valor) - total) < 0.005) itens = impItens(ex.itens);
       if (itens.length) base = r2(total - itens.reduce((s, i) => s + i.v, 0));
+      // A parte paga de outra forma é manual: ao corrigir mantém-se (nunca acima do novo total).
+      const outra = ex ? r2(Math.min(penaOutra(ex), total)) : 0, efetivo = r2(total - outra);
       // Mesma regra do formulário (savePena): o Edenred nunca fica negativo.
-      const avail = Math.max(0, penaBalBefore(o.data, ex ? ex.id : null, arr)), sug = penaSuggestFerias(total, avail);
+      const avail = Math.max(0, penaBalBefore(o.data, ex ? ex.id : null, arr)), sug = penaSuggestFerias(efetivo, avail);
       let fer = o.ferias != null ? o.ferias : (ex && ex.feriasManual ? +ex.ferias || 0 : sug);
-      fer = Math.min(Math.max(0, fer), total);
-      const minF = r2(Math.max(0, total - avail)); if (fer < minF - 0.005) fer = minF;
-      rec = { data: o.data, valor: -total, obs: o.descricao, ferias: r2(fer), feriasManual: Math.abs(fer - sug) > 0.005, base, itens };
+      fer = Math.min(Math.max(0, fer), efetivo);
+      const minF = r2(Math.max(0, efetivo - avail)); if (fer < minF - 0.005) fer = minF;
+      rec = { data: o.data, valor: -total, obs: o.descricao, ferias: r2(fer), feriasManual: Math.abs(fer - sug) > 0.005, base, itens,
+        outraVia: outra, outraViaDesc: outra ? ex.outraViaDesc || null : null };
     }
     if (ex) Object.assign(ex, rec); else arr.push(Object.assign({ id: tmp-- }, rec));
   });
@@ -843,6 +874,8 @@ function impPenaPatch(a, b) {
   if (!!a.feriasManual !== !!b.feriasManual) p.feriasManual = b.feriasManual;
   if ((a.base ?? null) !== (b.base ?? null)) p.base = b.base;
   if (JSON.stringify(a.itens || []) !== JSON.stringify(b.itens || [])) p.itens = b.itens;
+  if (Math.abs((+a.outraVia || 0) - (+b.outraVia || 0)) > 0.005) p.outraVia = b.outraVia;
+  if ((a.outraViaDesc || "") !== (b.outraViaDesc || "")) p.outraViaDesc = b.outraViaDesc;
   return p;
 }
 function withMovs(arr, fn) { const o = DATA.movimentos; DATA.movimentos = arr; try { return fn(); } finally { DATA.movimentos = o; } }
@@ -874,6 +907,7 @@ function impSubline(alvo, o) {
   let s = TIPO_LBL[o.tipo];
   if (o.tipo === "pagamento" && o.itens.length) s += " · " + fmt(r2(o.valor - o.itens.reduce((t, i) => t + i.v, 0))) + o.itens.map(i => (i.v < 0 ? " − " : " + ") + i.d + " " + fmt(Math.abs(i.v))).join("");
   if (o.tipo === "pagamento" && o.ferias != null && o.ferias > 0.005) s += " · " + fmt(o.ferias) + " pela conta de férias";
+  if (o.tipo === "pagamento" && o.ex && !o.ex.auto && penaOutra(o.ex) > 0.005) s += " · " + fmt(Math.min(penaOutra(o.ex), o.valor)) + " de outra forma (mantém-se)";
   return s;
 }
 function impCard(alvo, o) {
@@ -1024,7 +1058,9 @@ function bindEvents() {
   document.querySelectorAll("#segPenaSinal button").forEach(b => b.onclick = () => { penaSign = +b.dataset.ps; setPenaSignUI(); penaLastSug = null; updPenaSplit(); });
   document.getElementById("btnPastPena").onclick = () => { showPastPena = !showPastPena; renderPenas(); };
   document.getElementById("btnSavePena").onclick = savePena; document.getElementById("btnDelPena").onclick = delPena;
-  ["pValor", "pFerias", "pData"].forEach(id => document.getElementById(id).addEventListener("input", updPenaSplit));
+  ["pValor", "pFerias", "pData", "pOutra"].forEach(id => document.getElementById(id).addEventListener("input", updPenaSplit));
+  document.getElementById("btnAddOutra").onclick = () => { setPenaOutraUI(true); updPenaSplit(); document.getElementById("pOutra").focus(); };
+  document.getElementById("pOutraX").onclick = () => { document.getElementById("pOutra").value = ""; document.getElementById("pOutraDesc").value = ""; setPenaOutraUI(false); updPenaSplit(); };
   document.getElementById("btnAddItem").onclick = () => { penaItemRow("", ""); updPenaSplit(); };
 
   document.getElementById("btnImpConta").onclick = () => openImport("conta");
