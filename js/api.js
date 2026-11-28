@@ -40,6 +40,7 @@ const penaFromRow = (r) => ({
   ferias: Number(r.ferias), feriasManual: !!r.ferias_manual,
   base: r.base == null ? undefined : Number(r.base),
   itens: Array.isArray(r.itens) ? r.itens : [],
+  outraVia: Number(r.outra_via) || 0, outraViaDesc: r.outra_via_desc || "",
 });
 
 const simFromRow = (r) => ({
@@ -174,6 +175,7 @@ export const API = {
     const { data, error } = await must().from("penas").insert({
       data: p.data, valor: p.valor, obs: p.obs, ferias: p.ferias || 0,
       ferias_manual: !!p.feriasManual, base: p.base ?? null, itens: p.itens || [],
+      outra_via: p.outraVia || 0, outra_via_desc: p.outraViaDesc || null,
     }).select().single();
     throwErr(error, "Não foi possível adicionar o movimento");
     return penaFromRow(data);
@@ -187,6 +189,8 @@ export const API = {
     if ("feriasManual" in patch) row.ferias_manual = !!patch.feriasManual;
     if ("base" in patch) row.base = patch.base ?? null;
     if ("itens" in patch) row.itens = patch.itens || [];
+    if ("outraVia" in patch) row.outra_via = patch.outraVia || 0;
+    if ("outraViaDesc" in patch) row.outra_via_desc = patch.outraViaDesc || null;
     const { data, error } = await must().from("penas").update(row).eq("id", id).select().single();
     throwErr(error, "Não foi possível guardar o movimento");
     return penaFromRow(data);
