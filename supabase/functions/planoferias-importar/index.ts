@@ -2,7 +2,7 @@
    PlanoFerias — Edge Function "planoferias-importar"
    ------------------------------------------------------------
    Recebe documentos (capturas de ecrã, PDF, CSV/TXT) + a lista de
-   movimentos já registados na app e pede ao Claude que proponha
+   movimentos já registados na app e pede ao Gemini que proponha
    o que criar/corrigir. NÃO escreve nada na BD: devolve propostas
    e é a app (js/app.js) que as mostra para revisão e só grava as
    que o utilizador aprovar.
@@ -12,23 +12,29 @@
      planoferias.is_member() com o JWT do próprio utilizador — o
      projeto Supabase é partilhado com outras apps, por isso um JWT
      válido não chega).
-   - A chave da Anthropic vive no segredo ANTHROPIC_API_KEY das Edge
-     Functions (nunca no frontend).
+   - A chave vive no segredo GEMINI_API_KEY das Edge Functions (o
+     mesmo das outras apps do projeto; nunca no frontend).
    - O prompt de sistema é montado aqui; o cliente só manda dados.
+
+   Modelo: mesma estratégia das funções irmãs (sugerir-vinho, ...):
+   GEMINI_MODEL se estiver definido, depois o ponteiro
+   "gemini-flash-latest", depois outros flash descobertos na API e,
+   em último caso, "gemini-flash-lite-latest". Só ponteiros/descoberta,
+   nunca nomes de versão fixos (a Google reforma-os).
 
    Deploy: ver db/README.md (secção "Importação com IA").
    ============================================================ */
 
-import Anthropic from "@anthropic-ai/sdk";
-import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { z } from "zod";
 
-const MODEL = "claude-opus-5-5";
-// "medium" mantém a resposta dentro do limite de 150 s das Edge Functions
-// (plano grátis). Se a qualidade das correspondências não chegar, experimentar "high".
-const EFFORT = "medium" as const;
+const GAPI = "https://generativelanguage.googleapis.com/v1beta";
+// Teto POSITIVO de raciocínio — nunca ilimitado (dava "200 vazio" nas
+// funções irmãs). Emparelhar previsões com movimentos reais pede algum.
+const THINKING_BUDGET = 4096;
+// Limite de 150 s das Edge Functions (plano grátis): deixa margem para responder.
+const PRAZO_MS = 135_000;
 const MAX_FICHEIROS = 10;
-const MAX_CARACTERES_FICHEIROS = 22 * 1024 * 1024; // ~16 MB em binário (base64)
+const MAX_CARACTERES_FICHEIROS = 18_000_000; // base64; o Gemini aceita até ~20 MB por pedido
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -38,11 +44,6 @@ const CORS = {
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
-}
-
-class ErroImport extends Error {
-  status: number;
-  constructor(message: string, status: number) { super(message); this.status = status; }
 }
 
 /* ---------- pedido (vindo da app) ---------- */
@@ -62,47 +63,6 @@ const Pedido = z.object({
 });
 type Pedido = z.infer<typeof Pedido>;
 
-/* ---------- resposta (structured output do Claude) ---------- */
-
-const camposComuns = {
-  origem: z.string().describe("A linha do documento tal como aparece (abreviada)"),
-  acao: z.enum(["criar", "corrigir", "ok"]),
-  ref_id: z.string().nullable().describe("id do registo existente (corrigir/ok); null em criar"),
-  data: z.string().describe("AAAA-MM-DD"),
-  descricao: z.string(),
-};
-const camposFinais = {
-  motivo: z.string().describe("1 frase curta a justificar a decisão"),
-  confianca: z.enum(["alta", "media", "baixa"]),
-};
-
-const PropostaConta = z.object({
-  ...camposComuns,
-  tipo: z.enum(["contribuicao", "receita", "despesa"]),
-  pessoa: z.enum(["Diogo", "Margarida", "Comum"]),
-  valor: z.number().describe("Euros, sempre positivo; o sentido vem do tipo"),
-  ...camposFinais,
-});
-
-const PropostaPenas = z.object({
-  ...camposComuns,
-  tipo: z.enum(["carregamento", "pagamento"]),
-  valor: z.number().describe("Euros, sempre positivo. Num pagamento: o TOTAL pago (parte Edenred + parte da conta de férias)"),
-  base: z.number().nullable().describe("Mensalidade base quando há itens discriminados; senão null"),
-  itens: z.array(z.object({ d: z.string(), v: z.number() })).describe("Extras (+) e descontos (−) do pagamento; [] se não houver"),
-  ferias: z.number().nullable().describe("Parte paga pela conta de férias, só se for conhecida; senão null"),
-  ...camposFinais,
-});
-
-const resultadoDe = <T extends z.ZodType>(proposta: T) => z.object({
-  resumo: z.string(),
-  saldo_documento: z.object({ valor: z.number(), data: z.string() }).nullable(),
-  propostas: z.array(proposta),
-  avisos: z.array(z.string()),
-});
-const ResultadoConta = resultadoDe(PropostaConta);
-const ResultadoPenas = resultadoDe(PropostaPenas);
-
 /* ---------- prompts ---------- */
 
 const REGRAS_GERAIS = `És o assistente de importação da app "Plano de Férias", usada por um casal (Diogo e Margarida, Portugal) para planear o dinheiro das férias. Recebes documentos (capturas de ecrã de apps bancárias, extratos em PDF/CSV, faturas ou recibos) e, em JSON, os movimentos que já estão registados na app. O teu trabalho é identificar cada movimento real que aparece nos documentos, compará-lo com os registos existentes e propor só o necessário para a app ficar igual à realidade. O utilizador revê tudo antes de gravar.
@@ -110,7 +70,7 @@ const REGRAS_GERAIS = `És o assistente de importação da app "Plano de Férias
 Regras gerais:
 - Lê todas as linhas visíveis de todos os documentos. Ignora linhas cortadas ou ilegíveis e menciona-as em "avisos". Se o mesmo movimento aparece em mais do que um documento (ex.: capturas sobrepostas), conta-o uma só vez.
 - Datas em AAAA-MM-DD. "Hoje", "Ontem" e datas sem ano interpretam-se a partir de "hoje" no contexto.
-- "valor" é sempre positivo (em euros); o sentido vem de "tipo".
+- "valor" é sempre positivo (em euros, número com ponto decimal, sem símbolo); o sentido vem de "tipo".
 - Cada movimento real dá exatamente uma proposta:
   - "ok": já está registado corretamente (ref_id = id do registo).
   - "corrigir": corresponde a um registo existente (previsto ou lançado à mão) mas a data, o valor ou a descrição não batem com a realidade. ref_id = id do registo; devolve o registo completo tal como deve ficar, mantendo os campos que não mudam.
@@ -137,7 +97,10 @@ Campos de cada proposta:
 - Quem é quem: "quem_importa" é quem está a usar a app e tirou as capturas. Numa app bancária, a conta do próprio ("Pessoal", "Principal", "Conta à ordem"...) é de "quem_importa". Transferências vindas de outra pessoa identificada por nome ou iniciais são do outro membro do casal, salvo indicação em contrário nas notas.
 - Descrição de uma contribuição: termina com o nome da pessoa (ex.: "Reforço Verão Diogo"). Duas pessoas a transferir no mesmo dia com a mesma referência são dois movimentos separados.
 
-Movimentos automáticos: os registos com "auto": true são gerados pela app — a poupança mensal ("Poupança Diogo" / "Poupança Margarida", num dia fixo de cada mês) e a parte das mensalidades do Edenred paga por esta conta ("Penas: ..."). Não podem ser corrigidos aqui. Se um movimento do documento corresponde a um deles, usa "ok" com o ref_id do automático, mesmo que a data difira uns dias; se o valor for diferente, usa na mesma "ok" e explica a diferença em "avisos".`;
+Movimentos automáticos: os registos com "auto": true são gerados pela app — a poupança mensal ("Poupança Diogo" / "Poupança Margarida", num dia fixo de cada mês) e a parte das mensalidades do Edenred paga por esta conta ("Penas: ..."). Não podem ser corrigidos aqui. Se um movimento do documento corresponde a um deles, usa "ok" com o ref_id do automático, mesmo que a data difira uns dias; se o valor for diferente, usa na mesma "ok" e explica a diferença em "avisos".
+
+Formato da resposta: só um objeto JSON, sem texto à volta, com exatamente esta forma:
+{"resumo": "...", "saldo_documento": {"valor": 1706.77, "data": "AAAA-MM-DD"} ou null, "propostas": [{"origem": "...", "acao": "criar" | "corrigir" | "ok", "ref_id": "id do registo" ou null, "data": "AAAA-MM-DD", "descricao": "...", "tipo": "contribuicao" | "receita" | "despesa", "pessoa": "Diogo" | "Margarida" | "Comum", "valor": 250.0, "motivo": "...", "confianca": "alta" | "media" | "baixa"}], "avisos": ["..."]}`;
 
 const SYSTEM_PENAS = `${REGRAS_GERAIS}
 
@@ -153,7 +116,10 @@ Como a app regista um pagamento: "valor_total" é o total pago; parte sai do car
 - "ferias": null (a app calcula a divisão sozinha), exceto no caso acima ou se o documento/notas disserem quanto pagou a conta de férias.
 - "base" null e "itens" [] quando não há discriminação. Ao corrigir sem mudar o total, copia "base" e "itens" do registo.
 - Descrições no estilo das existentes ("Carregamento Edenred", "Mensalidade Nov/26"...). Ao corrigir uma previsão, mantém a descrição dela.
-- "saldo_documento": a lista do Edenred mostra o saldo após cada movimento; usa o saldo após o movimento mais recente, com a data desse movimento.`;
+- "saldo_documento": a lista do Edenred mostra o saldo após cada movimento; usa o saldo após o movimento mais recente, com a data desse movimento.
+
+Formato da resposta: só um objeto JSON, sem texto à volta, com exatamente esta forma:
+{"resumo": "...", "saldo_documento": {"valor": 516.77, "data": "AAAA-MM-DD"} ou null, "propostas": [{"origem": "...", "acao": "criar" | "corrigir" | "ok", "ref_id": "id do registo" ou null, "data": "AAAA-MM-DD", "descricao": "...", "tipo": "carregamento" | "pagamento", "valor": 704.99, "base": número ou null, "itens": [{"d": "...", "v": -75.75}], "ferias": número ou null, "motivo": "...", "confianca": "alta" | "media" | "baixa"}], "avisos": ["..."]}`;
 
 /* ---------- acesso ---------- */
 
@@ -168,19 +134,125 @@ async function isMember(authorization: string, apikey: string): Promise<boolean>
   return (await r.json()) === true;
 }
 
+/* ---------- escolha do modelo (mesma estratégia das funções irmãs) ---------- */
+
+let _flash: string[] | null = null;
+function rankFlash(names: string[]): string[] {
+  const ok = [...new Set(names.filter((n) => n.includes("flash") && !/(lite|8b|image|tts|live|audio|embed|exp|preview|thinking)/.test(n)))];
+  const score = (n: string) => n === "gemini-flash-latest" ? 100 : parseFloat(n.match(/^gemini-(\d+(?:\.\d+)?)-flash$/)?.[1] ?? "0");
+  return ok.sort((a, b) => score(b) - score(a) || a.localeCompare(b));
+}
+async function descobrirFlash(key: string, signal: AbortSignal): Promise<string[]> {
+  if (_flash) return _flash;
+  try {
+    const names: string[] = [];
+    let page = "";
+    for (let i = 0; i < 3; i++) {
+      const r = await fetch(`${GAPI}/models?pageSize=200${page ? `&pageToken=${page}` : ""}`, { headers: { "x-goog-api-key": key }, signal });
+      if (!r.ok) break;
+      const d = await r.json();
+      for (const m of d.models ?? []) {
+        if ((m.supportedGenerationMethods ?? []).includes("generateContent")) names.push(String(m.name).replace(/^models\//, ""));
+      }
+      page = d.nextPageToken ?? "";
+      if (!page) break;
+    }
+    const ranked = rankFlash(names);
+    if (ranked.length) _flash = ranked;
+  } catch (_) { /* fica só com os ponteiros */ }
+  return _flash ?? [];
+}
+
+/* ---------- resposta do modelo ---------- */
+
+function extrairJson(txt: string): unknown | null {
+  const s = String(txt || "").trim();
+  if (!s) return null;
+  try { return JSON.parse(s); } catch (_) { /* segue */ }
+  const semFences = s.replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
+  try { return JSON.parse(semFences); } catch (_) { /* segue */ }
+  const ini = semFences.indexOf("{");
+  if (ini < 0) return null;
+  let nivel = 0, emString = false, escape = false;
+  for (let i = ini; i < semFences.length; i++) {
+    const c = semFences[i];
+    if (escape) { escape = false; continue; }
+    if (c === "\\") { escape = true; continue; }
+    if (c === '"') { emString = !emString; continue; }
+    if (emString) continue;
+    if (c === "{") nivel++;
+    else if (c === "}" && --nivel === 0) {
+      try { return JSON.parse(semFences.slice(ini, i + 1)); } catch (_) { return null; }
+    }
+  }
+  return null;
+}
+
+// deno-lint-ignore no-explicit-any
+type Qualquer = any;
+const txt = (v: unknown) => (v == null ? "" : String(v)).trim();
+const semAcentos = (v: unknown) => txt(v).toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+function num(v: unknown): number | null {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  const s = txt(v).replace(/[€\s]/g, "");
+  if (!s) return null;
+  const n = parseFloat(/,\d{1,2}$/.test(s) ? s.replace(/\./g, "").replace(",", ".") : s.replace(/,/g, ""));
+  return Number.isFinite(n) ? n : null;
+}
+const umDe = <T extends string>(v: unknown, opcoes: readonly T[], def: T): T => {
+  const s = semAcentos(v);
+  return (opcoes.find((o) => semAcentos(o) === s) ?? def);
+};
+
+/* Põe a resposta do modelo na forma que a app espera (sem rebentar com
+   pequenas variações: acentos, números em texto, campos em falta...).
+   Devolve null se nem sequer houver uma lista de propostas. */
+function normalizar(j: Qualquer, alvo: Pedido["alvo"]) {
+  if (!j || typeof j !== "object" || !Array.isArray(j.propostas)) return null;
+  const propostas = j.propostas.filter((p: Qualquer) => p && typeof p === "object").map((p: Qualquer) => {
+    const comum = {
+      origem: txt(p.origem),
+      acao: umDe(p.acao, ["criar", "corrigir", "ok"] as const, "criar"),
+      ref_id: p.ref_id == null || txt(p.ref_id) === "" || semAcentos(p.ref_id) === "null" ? null : txt(p.ref_id),
+      data: txt(p.data).slice(0, 10),
+      descricao: txt(p.descricao),
+      valor: Math.abs(num(p.valor) ?? 0),
+      motivo: txt(p.motivo),
+      confianca: umDe(p.confianca, ["alta", "media", "baixa"] as const, "media"),
+    };
+    if (alvo === "conta") {
+      return { ...comum, tipo: umDe(p.tipo, ["contribuicao", "receita", "despesa"] as const, "despesa"), pessoa: umDe(p.pessoa, ["Diogo", "Margarida", "Comum"] as const, "Comum") };
+    }
+    const itens = (Array.isArray(p.itens) ? p.itens : [])
+      .map((i: Qualquer) => ({ d: txt(i?.d), v: num(i?.v) }))
+      .filter((i: { d: string; v: number | null }) => i.d && i.v != null && Math.abs(i.v) > 0.005);
+    const ferias = num(p.ferias);
+    return {
+      ...comum,
+      tipo: umDe(p.tipo, ["carregamento", "pagamento"] as const, "pagamento"),
+      base: num(p.base),
+      itens,
+      ferias: ferias == null ? null : Math.abs(ferias),
+    };
+  });
+  const sd = j.saldo_documento;
+  const sdValor = sd && typeof sd === "object" ? num(sd.valor) : null;
+  return {
+    resumo: txt(j.resumo),
+    saldo_documento: sdValor != null && /^\d{4}-\d{2}-\d{2}$/.test(txt(sd.data).slice(0, 10)) ? { valor: sdValor, data: txt(sd.data).slice(0, 10) } : null,
+    propostas,
+    avisos: (Array.isArray(j.avisos) ? j.avisos : []).map(txt).filter(Boolean),
+  };
+}
+
 /* ---------- análise ---------- */
 
-function conteudo(p: Pedido): Anthropic.Beta.BetaContentBlockParam[] {
-  const blocos: Anthropic.Beta.BetaContentBlockParam[] = [];
+function partes(p: Pedido): Qualquer[] {
+  const out: Qualquer[] = [];
   p.ficheiros.forEach((f, i) => {
-    blocos.push({ type: "text", text: `Documento ${i + 1}: ${f.nome}` });
-    if (f.tipo === "application/pdf") {
-      blocos.push({ type: "document", title: f.nome, source: { type: "base64", media_type: "application/pdf", data: f.dados } });
-    } else if (f.tipo === "text/plain") {
-      blocos.push({ type: "text", text: `<documento nome="${f.nome.replace(/"/g, "'")}">\n${f.dados}\n</documento>` });
-    } else {
-      blocos.push({ type: "image", source: { type: "base64", media_type: f.tipo, data: f.dados } });
-    }
+    out.push({ text: `Documento ${i + 1}: ${f.nome}` });
+    if (f.tipo === "text/plain") out.push({ text: `<documento nome="${f.nome.replace(/"/g, "'")}">\n${f.dados}\n</documento>` });
+    else out.push({ inline_data: { mime_type: f.tipo, data: f.dados } });
   });
   const contexto = {
     alvo: p.alvo,
@@ -190,51 +262,83 @@ function conteudo(p: Pedido): Anthropic.Beta.BetaContentBlockParam[] {
     saldo_app_hoje: p.saldo_app_hoje ?? null,
     existentes: p.existentes,
   };
-  blocos.push({
-    type: "text",
-    text: "Contexto da app (JSON):\n" + JSON.stringify(contexto) + "\n\nAnalisa os documentos acima e devolve as propostas.",
-  });
-  return blocos;
+  out.push({ text: "Contexto da app (JSON):\n" + JSON.stringify(contexto) + "\n\nAnalisa os documentos acima e devolve só o JSON pedido." });
+  return out;
 }
 
-async function analisar(p: Pedido, apiKey: string) {
-  const client = new Anthropic({ apiKey, timeout: 140_000, maxRetries: 2 });
-  const schema = p.alvo === "conta" ? ResultadoConta : ResultadoPenas;
-  const stream = client.beta.messages.stream({
-    model: MODEL,
-    max_tokens: 32000,
-    // Se o modelo recusar por política, o servidor tenta um modelo alternativo.
-    betas: ["server-side-fallback-2026-07-01"],
-    fallbacks: "default",
-    output_config: { effort: EFFORT, format: betaZodOutputFormat(schema) },
-    system: p.alvo === "conta" ? SYSTEM_CONTA : SYSTEM_PENAS,
-    messages: [{ role: "user", content: conteudo(p) }],
-  });
-  const msg = await stream.finalMessage();
-  console.log("[importar]", p.alvo, msg.model, msg.stop_reason, JSON.stringify(msg.usage));
-  if (msg.stop_reason === "refusal") throw new ErroImport("O modelo recusou analisar estes documentos.", 422);
-  if (msg.stop_reason === "max_tokens") throw new ErroImport("Resposta demasiado longa — tenta com menos documentos de cada vez.", 422);
-  if (!msg.parsed_output) throw new ErroImport("A IA não devolveu um resultado válido. Tenta outra vez.", 502);
-  return {
-    ...msg.parsed_output,
-    modelo: msg.model,
-    uso: { entrada: msg.usage.input_tokens, saida: msg.usage.output_tokens },
+class ErroAnalise extends Error {
+  status: number;
+  constructor(message: string, status: number) { super(message); this.status = status; }
+}
+
+async function analisar(p: Pedido, key: string) {
+  const fim = Date.now() + PRAZO_MS;
+  const corpoBase = {
+    system_instruction: { parts: [{ text: p.alvo === "conta" ? SYSTEM_CONTA : SYSTEM_PENAS }] },
+    contents: [{ role: "user", parts: partes(p) }],
   };
-}
+  const motivos: string[] = [];
+  let chaveRecusada = false;
 
-function erroParaResposta(e: unknown): Response {
-  if (e instanceof ErroImport) return json({ error: e.message }, e.status);
-  if (e instanceof Anthropic.AuthenticationError) return json({ error: "A chave ANTHROPIC_API_KEY é inválida (Supabase → Edge Functions → Secrets)." }, 500);
-  if (e instanceof Anthropic.PermissionDeniedError) return json({ error: "A chave da Anthropic não tem acesso a este modelo." }, 500);
-  if (e instanceof Anthropic.RateLimitError) return json({ error: "Limite de pedidos da API da Anthropic atingido — tenta daqui a um minuto." }, 429);
-  if (e instanceof Anthropic.BadRequestError) return json({ error: "A API da Anthropic recusou o pedido: " + e.message }, 400);
-  if (e instanceof Anthropic.APIConnectionTimeoutError) return json({ error: "A análise demorou demasiado. Tenta com menos documentos de cada vez." }, 504);
-  if (e instanceof Anthropic.APIConnectionError) return json({ error: "Não foi possível contactar a API da Anthropic." }, 502);
-  if (e instanceof Anthropic.APIError) return json({ error: `Erro da API da Anthropic (${e.status ?? "?"}): ${e.message}` }, 502);
-  console.error("[importar] erro inesperado", e);
-  // Ex.: a resposta não validou contra o schema (o SDK lança AnthropicError).
-  if (e instanceof Anthropic.AnthropicError) return json({ error: "A IA devolveu uma resposta num formato inesperado. Tenta outra vez." }, 502);
-  return json({ error: "Erro inesperado: " + (e instanceof Error ? e.message : String(e)) }, 500);
+  const tentar = async (m: string, pensar: boolean): Promise<Qualquer | null> => {
+    const resta = fim - Date.now();
+    if (resta < 5_000) { motivos.push(`sem tempo (${m})`); return null; }
+    const generationConfig: Record<string, unknown> = { response_mime_type: "application/json" };
+    if (pensar) generationConfig.thinkingConfig = { thinkingBudget: THINKING_BUDGET };
+    let r: Response;
+    try {
+      r = await fetch(`${GAPI}/models/${m}:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+        signal: AbortSignal.timeout(resta),
+        body: JSON.stringify({ ...corpoBase, generationConfig }),
+      });
+    } catch (e) {
+      motivos.push(`${e instanceof Error && e.name === "TimeoutError" ? "timeout" : "sem ligação"} (${m})`);
+      return null;
+    }
+    // Um 400 com thinkingConfig pode ser só o modelo a recusá-lo: repete sem ele.
+    if (r.status === 400 && pensar) return await tentar(m, false);
+    if (r.status === 401 || r.status === 403) chaveRecusada = true;
+    if (!r.ok) { motivos.push(`HTTP ${r.status} (${m})`); return null; }
+    const d = await r.json();
+    const cand = d?.candidates?.[0];
+    const texto = (cand?.content?.parts ?? []).filter((x: Qualquer) => !x?.thought).map((x: Qualquer) => x?.text ?? "").join("").trim();
+    const u = d?.usageMetadata ?? {};
+    console.log("[importar]", p.alvo, m, cand?.finishReason, JSON.stringify(u));
+    // Um 200 vazio não é "não há nada" — passa ao modelo seguinte.
+    if (!texto) { motivos.push(`${cand?.finishReason || d?.promptFeedback?.blockReason || "vazio"} (${m})`); return null; }
+    const res = normalizar(extrairJson(texto), p.alvo);
+    if (!res) { motivos.push(`resposta ilegível (${m})`); return null; }
+    return {
+      ...res,
+      modelo: m,
+      uso: { entrada: u.promptTokenCount ?? null, saida: (u.candidatesTokenCount ?? 0) + (u.thoughtsTokenCount ?? 0) },
+    };
+  };
+
+  const tentados = new Set<string>();
+  const correr = async (lista: (string | undefined)[]) => {
+    for (const m of lista) {
+      if (!m || tentados.has(m)) continue;
+      tentados.add(m);
+      const res = await tentar(m, true);
+      if (res) return res;
+      if (chaveRecusada) return null;
+    }
+    return null;
+  };
+
+  const res = await correr([Deno.env.get("GEMINI_MODEL"), "gemini-flash-latest"])
+    ?? (chaveRecusada ? null : await correr(await descobrirFlash(key, AbortSignal.timeout(Math.max(1_000, Math.min(10_000, fim - Date.now()))))))
+    ?? (chaveRecusada ? null : await correr([Deno.env.get("GEMINI_CHEAP_MODEL") || "gemini-flash-lite-latest"]));
+  if (res) return res;
+  if (chaveRecusada) throw new ErroAnalise("A chave GEMINI_API_KEY foi recusada pela Google.", 500);
+  const soLimites = motivos.length > 0 && motivos.every((x) => x.startsWith("HTTP 429"));
+  throw new ErroAnalise(
+    soLimites ? "Limite de pedidos do Gemini atingido — tenta daqui a um minuto." : "O Gemini não conseguiu analisar os documentos (" + motivos.join("; ") + "). Tenta outra vez.",
+    soLimites ? 429 : 502,
+  );
 }
 
 Deno.serve(async (req: Request) => {
@@ -250,8 +354,8 @@ Deno.serve(async (req: Request) => {
     return json({ error: "Não foi possível validar o acesso" }, 502);
   }
 
-  const apiKey = Deno.env.get("ANTHROPIC_API_KEY");
-  if (!apiKey) return json({ error: "Falta configurar o segredo ANTHROPIC_API_KEY (Supabase → Edge Functions → Secrets)." }, 500);
+  const key = Deno.env.get("GEMINI_API_KEY");
+  if (!key) return json({ error: "Falta configurar o segredo GEMINI_API_KEY (Supabase → Edge Functions → Secrets)." }, 500);
 
   let corpo: unknown;
   try { corpo = await req.json(); } catch (_e) { return json({ error: "Pedido inválido (JSON)" }, 400); }
@@ -261,8 +365,10 @@ Deno.serve(async (req: Request) => {
   if (tamanho > MAX_CARACTERES_FICHEIROS) return json({ error: "Ficheiros demasiado grandes — envia menos de cada vez." }, 413);
 
   try {
-    return json(await analisar(v.data, apiKey));
+    return json(await analisar(v.data, key));
   } catch (e) {
-    return erroParaResposta(e);
+    if (e instanceof ErroAnalise) return json({ error: e.message }, e.status);
+    console.error("[importar] erro inesperado", e);
+    return json({ error: "Erro inesperado: " + (e instanceof Error ? e.message : String(e)) }, 500);
   }
 });

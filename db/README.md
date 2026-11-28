@@ -73,28 +73,29 @@ só os recebe de volta depois do INSERT.
 ## Importação com IA (Edge Function `planoferias-importar`)
 
 Os botões **✨ Importar** (separadores *Movimentos* e *Edenred Penas*) enviam capturas de ecrã,
-PDFs ou CSVs para a Edge Function `supabase/functions/planoferias-importar/`, que pede ao Claude
-(Anthropic) propostas de movimentos a **criar** ou **corrigir**. A função **não grava nada**: a app
-mostra as propostas para revisão (com a comparação do saldo do documento com o da app) e só
-grava, pelo `js/api.js` normal, as que o utilizador deixar marcadas.
+PDFs ou CSVs para a Edge Function `supabase/functions/planoferias-importar/`, que pede ao
+**Gemini** (Google) propostas de movimentos a **criar** ou **corrigir**. A função **não grava
+nada**: a app mostra as propostas para revisão (com a comparação do saldo do documento com o da
+app) e só grava, pelo `js/api.js` normal, as que o utilizador deixar marcadas.
 
 - Não precisa de alterações ao schema (usa as tabelas `movimentos` e `penas` de sempre).
 - Só os membros do PlanoFerias a podem usar: a função chama `planoferias.is_member()` com o JWT
   do próprio utilizador (o projeto é partilhado com outras apps, por isso um JWT válido não chega).
-- Modelo: `claude-opus-5-5` (constantes `MODEL`/`EFFORT` no topo do `index.ts`), com structured
-  outputs e *fallback* automático no servidor se o modelo recusar o pedido.
+- Usa o segredo **`GEMINI_API_KEY`** que já existe no projeto (partilhado com as outras apps) —
+  não é preciso configurar nada de novo.
+- Modelo: mesma estratégia das funções irmãs (`sugerir-vinho`, ...): `GEMINI_MODEL` se estiver
+  definido → `gemini-flash-latest` → outros *flash* descobertos na API → `GEMINI_CHEAP_MODEL` ou
+  `gemini-flash-lite-latest` em último caso. Só ponteiros `-latest`/descoberta, nunca nomes de
+  versão fixos (a Google reforma-os). Raciocínio com teto positivo (`THINKING_BUDGET`).
 
-### Configurar (uma vez)
+### Publicar a função
 
-1. **Chave da Anthropic** — cria uma API key em console.anthropic.com (precisa de créditos) e
-   guarda-a como segredo das Edge Functions: *Project Settings → Edge Functions → Secrets* (ou
-   *Edge Functions → Secrets*) → `ANTHROPIC_API_KEY`. Nunca a metas no frontend nem no repo.
-2. **Publicar a função** (só é preciso voltar a fazer se mudares o código dela):
-   ```bash
-   supabase functions deploy planoferias-importar --project-ref gjweqwfbnkgnibhajldc
-   ```
-   Mantém a verificação de JWT ligada (é o default).
+Só é preciso voltar a fazer se mudares o código dela:
+```bash
+supabase functions deploy planoferias-importar --project-ref gjweqwfbnkgnibhajldc
+```
+Mantém a verificação de JWT ligada (é o default).
 
-Limites: até 10 ficheiros / ~15 MB por análise; as imagens são convertidas no browser para JPEG
-(máx. 2576 px no lado maior). Cada análise demora tipicamente 20–60 s. Se a função falhar com
-*timeout* (504), envia menos documentos de cada vez.
+Limites: até 10 ficheiros / ~12 MB por análise (o Gemini aceita ~20 MB por pedido, em base64);
+as imagens são convertidas no browser para JPEG (máx. 2576 px no lado maior). Se a análise
+falhar por tempo (limite de 150 s das Edge Functions), envia menos documentos de cada vez.
