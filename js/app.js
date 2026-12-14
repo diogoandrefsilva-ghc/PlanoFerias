@@ -13,6 +13,7 @@ import { LOAD_ERROR } from "./supabase.js";
 /* ---------- estado ---------- */
 let DATA = null, myProfile = null, eventsBound = false;
 let chS = null, chM = null, chSim = null, editId = null, editPenaId = null;
+const RECENT_DIAS = 30, RECENT_MAX = 3; // movimentos recentes sempre visíveis (ver renderMov)
 let showPast = false, showPastPena = false, penaLastSug = null, reforcoMode = false, penaSign = -1;
 let mTipo = "contribuicao", simType = "deposito";
 
@@ -118,10 +119,15 @@ function renderMov() {
   const C = calc(L); const minSaldo = C.low[0] ? C.low[0].saldo : null, minData = C.low[0] ? C.low[0].data : null;
   const fs = document.getElementById("mSearch").value.toLowerCase().trim();
   const ft = document.getElementById("mTipo").value;
-  const pastCount = L.filter(m => m.data < t).length;
+  const match = m => (!fs || m.descricao.toLowerCase().includes(fs)) && (!ft || m.tipo === ft);
+  // Com os anteriores ocultos, continuam visíveis os movimentos mais recentes:
+  // os dos últimos RECENT_DIAS dias, até um máximo de RECENT_MAX.
+  const desde = new Date(Date.now() - RECENT_DIAS * 864e5).toISOString().slice(0, 10);
+  const recentes = new Set(L.filter(m => m.data < t && m.data >= desde && match(m)).slice(-RECENT_MAX));
+  const pastCount = L.filter(m => m.data < t).length - recentes.size;
   const btn = document.getElementById("btnPast");
   if (btn) { btn.style.display = pastCount ? "inline-flex" : "none"; btn.textContent = showPast ? "Ocultar anteriores" : "Mostrar anteriores (" + pastCount + ")"; btn.classList.toggle("primary", showPast); }
-  const rows = L.filter(m => (showPast || m.data >= t) && (!fs || m.descricao.toLowerCase().includes(fs)) && (!ft || m.tipo === ft));
+  const rows = L.filter(m => (showPast || m.data >= t || recentes.has(m)) && match(m));
   const body = document.getElementById("movBody");
   if (!rows.length) { body.innerHTML = '<tr><td colspan="3"><div class="empty"><div class="ic">∅</div>Sem movimentos.</div></td></tr>'; return; }
   let html = "", lastM = "";
